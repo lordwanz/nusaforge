@@ -52,7 +52,8 @@ export class LLMClient {
   async chatWithUsage(
     model: string,
     messages: Message[],
-    tools?: unknown[]
+    tools?: unknown[],
+    signal?: AbortSignal
   ): Promise<ChatResult> {
     const body: Record<string, unknown> = { model, messages };
     if (tools && tools.length > 0) {
@@ -71,7 +72,7 @@ export class LLMClient {
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
     });
 
     const rateLimit = parseRateLimit(res.headers);

@@ -496,6 +496,7 @@ export function printHelp(): void {
     ["/system [text]", "tampilkan atau ganti system prompt"],
     ["/shell [on|off]", "cek atau toggle shell tool saat chat"],
     ["/tools", "daftar tool coding aktif beserta deskripsi"],
+    ["/agents", "daftar definisi subagent & subagent sesi ini"],
     ["/history", "ringkasan pesan di context saat ini"],
     ["/clear", "bersihkan history percakapan"],
     ["/save [file]", "simpan transcript (.json atau .md)"],

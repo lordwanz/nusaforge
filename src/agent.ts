@@ -3,7 +3,7 @@ import { ChatResult, isContextOverflowError, LLMClient, Message, RateLimitInfo }
 import { Config } from "./config";
 import { discoverContextFiles, renderContextFiles } from "./context";
 import { McpManager, type McpServerConfig, type McpServerStatus } from "./mcp";
-import { ToolRegistry } from "./tools";
+import { ToolRegistry, type AgentBridge } from "./tools";
 import { theme } from "./theme";
 
 export interface UsageStats {
@@ -109,6 +109,8 @@ export class Agent {
   private skills = new Map<string, string>();
   private mcp = new McpManager();
   private mcpConfig?: Record<string, McpServerConfig>;
+  private inbox: string[] = [];
+  private inboxConsumed = 0;
   private repoRules: string;
 
   constructor(config: Config) {
@@ -149,6 +151,47 @@ export class Agent {
   toolList(): Array<{ name: string; description: string }> { return this.tools.describe(); }
   allowShell(): boolean { return this.tools.names().includes("shell"); }
   setAllowShell(enabled: boolean): void { this.tools.setAllowShell(enabled); }
+  setAllowedTools(names?: string[]): void { this.tools.setAllowedTools(names); }
+  /** Sambungkan orchestrator; depth 1 = root. Anak dapat bridge hanya bila depth + 1 < MAX_DEPTH */
+  attachOrchestrator(
+    orch: { bridgeFor(owner: Agent, depth: number): AgentBridge },
+    depth = 1
+  ): void {
+    this.tools.setBridge(orch.bridgeFor(this, depth));
+  }
+  subagents(): Array<{ name: string; description: string; status: string; report?: string }> {
+    return this.tools.bridgeList();
+  }
+  /** Warisi history parent (fork); disalin supaya mutasi anak tidak bocor ke induk */
+  inheritHistory(list: readonly Message[]): void {
+    this.messages = list.map((m) => ({ ...m }));
+  }
+  /** Pesan masuk dari subagent/orchestrator; dibaca pada iterasi berikutnya */
+  queueMessage(text: string): void { this.inbox.push(text); }
+  /** Gabungkan pemakaian token & statistik tool subagent ke sesi ini */
+  absorb(child: Agent): void {
+    const u = child.getSessionUsage();
+    const t = child.getToolStats();
+    this.sessionUsage.requests += u.requests;
+    this.sessionUsage.durationMs += u.durationMs;
+    if (u.hasTokenData) {
+      this.sessionUsage.hasTokenData = true;
+      this.sessionUsage.promptTokens += u.promptTokens;
+      this.sessionUsage.completionTokens += u.completionTokens;
+      this.sessionUsage.totalTokens += u.totalTokens;
+      this.sessionUsage.cachedTokens += u.cachedTokens;
+      this.sessionUsage.reasoningTokens += u.reasoningTokens;
+    }
+    this.toolStats.totalCalls += t.totalCalls;
+    this.toolStats.filesRead += t.filesRead;
+    this.toolStats.filesEdited += t.filesEdited;
+    this.toolStats.filesWritten += t.filesWritten;
+    this.toolStats.searches += t.searches;
+    this.toolStats.commandsRun += t.commandsRun;
+    // nol-kan setelah absorb supaya run berikutnya (send_message) tidak dihitung dua kali
+    child.sessionUsage = emptyUsage();
+    child.toolStats = emptyToolStats();
+  }
   async initMcp(): Promise<McpServerStatus[]> {
     return await this.mcp.connectAll(process.cwd(), this.mcpConfig);
   }
@@ -318,10 +361,10 @@ export class Agent {
   }
 
   /** Kirim request; kalau provider menolak karena context, pangkas lalu coba lagi */
-  private async chatWithOverflowRetry(schema: unknown[]): Promise<ChatResult> {
+  private async chatWithOverflowRetry(schema: unknown[], signal?: AbortSignal): Promise<ChatResult> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.client.chatWithUsage(this.model, this.requestMessages(), schema);
+        return await this.client.chatWithUsage(this.model, this.requestMessages(), schema, signal);
       } catch (e) {
         if (attempt >= 3 || !isContextOverflowError(e) || !this.shrinkContext()) throw e;
         console.error(
@@ -333,7 +376,8 @@ export class Agent {
 
   async run(
     userInput: string,
-    onToolCall?: (line: string) => void
+    onToolCall?: (line: string) => void,
+    signal?: AbortSignal
   ): Promise<string> {
     const savedLen = this.messages.length;
     this.messages.push({ role: "user", content: userInput });
@@ -344,7 +388,9 @@ export class Agent {
 
     try {
       for (let i = 0; i < maxIter; i++) {
-        const { message: reply, usage, rateLimit } = await this.chatWithOverflowRetry(schema);
+        if (signal?.aborted) throw new Error("aborted");
+        this.drainInbox();
+        const { message: reply, usage, rateLimit } = await this.chatWithOverflowRetry(schema, signal);
         if (rateLimit) this.lastRateLimit = rateLimit;
         turn.requests += 1;
         if (usage) {
@@ -364,34 +410,51 @@ export class Agent {
         if (calls.length === 0) {
           turn.durationMs = Date.now() - t0;
           this.recordUsage(turn);
+          this.commitInbox();
           return reply.content ?? "";
         }
 
-        for (const call of calls) {
-          const fnName = call.function?.name ?? "";
-          const fnArgs = call.function?.arguments ?? "{}";
-          this.trackTool(fnName);
+        const results = await Promise.all(
+          calls.map(async (call) => {
+            const fnName = call.function?.name ?? "";
+            const fnArgs = call.function?.arguments ?? "{}";
+            this.trackTool(fnName);
 
-          const iterTag = chalk.dim(`[${i + 1}/${maxIter}]`);
-          const logLine = `  ${iterTag} ${theme.title("⚙")} ${chalk.cyan(fnName)}(${chalk.dim(
-            truncate(fnArgs, 64)
-          )})`;
-          if (onToolCall) onToolCall(logLine);
-          else console.error(logLine);
+            const iterTag = chalk.dim(`[${i + 1}/${maxIter}]`);
+            const logLine = `  ${iterTag} ${theme.title("⚙")} ${chalk.cyan(fnName)}(${chalk.dim(
+              truncate(fnArgs, 64)
+            )})`;
+            if (onToolCall) onToolCall(logLine);
+            else console.error(logLine);
 
-          const result = await this.tools.execute(fnName, fnArgs);
-          this.messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: result,
-          });
+            const result = await this.tools.execute(fnName, fnArgs, signal);
+            return { id: call.id, result };
+          })
+        );
+        // urutan hasil tetap sesuai tool_calls agar history valid
+        for (const { id, result } of results) {
+          this.messages.push({ role: "tool", tool_call_id: id, content: result });
         }
       }
       throw new Error(`max iterations (${maxIter}) reached`);
     } catch (e) {
       this.messages.length = savedLen;
+      this.inboxConsumed = 0;
       throw e;
     }
+  }
+
+  /** Salin inbox ke history; penghapusan ditunda sampai run sukses (rollback aman) */
+  private drainInbox(): void {
+    while (this.inboxConsumed < this.inbox.length) {
+      this.messages.push({ role: "user", content: this.inbox[this.inboxConsumed++] });
+    }
+  }
+
+  private commitInbox(): void {
+    if (this.inboxConsumed === 0) return;
+    this.inbox.splice(0, this.inboxConsumed);
+    this.inboxConsumed = 0;
   }
 
   private trackTool(name: string): void {

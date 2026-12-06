@@ -37,6 +37,7 @@
 - [Konfigurasi](#konfigurasi)
 - [Level model](#level-model)
 - [Skill](#skill)
+- [Subagent](#subagent)
 - [MCP](#mcp-model-context-protocol)
 - [Slash command](#slash-command)
 - [Slash Command Popup](#slash-command-popup)
@@ -64,6 +65,7 @@ Cocok untuk provider apa pun yang menyediakan endpoint `/chat/completions` yang 
 - **Command Navigation:** navigasi command melalui antarmuka terminal.
 - **Model Level:** `low` dan `high`; `low` menjawab langsung tanpa tool, `high` menjalankan agent loop penuh.
 - **Skill System:** skill dari `skills/<nama>/SKILL.md` dan `.nusa-forge/skills/<nama>/SKILL.md`.
+- **Subagent:** delegasi tugas ke subagent lewat tool `task`, `send_message`, `list_agents`, dan `cancel_agent`.
 - **Context Monitoring:** pemantauan context, token budget, rate limit, dan statistik usage.
 - **Interactive Mode:** mode chat interaktif, sekali jalan, atau binary standalone.
 - **Provider Flexible:** dukungan endpoint LLM yang kompatibel dengan OpenAI.
@@ -275,6 +277,47 @@ nusaforge --skill review
 
 Folder `.nusa-forge/skills` di workspace juga dibaca dan diprioritaskan untuk skill lokal proyek.
 
+## Subagent
+
+Subagent menjalankan tugas berulang tanpa mengganggu sesi utama. Definisikan lewat file markdown:
+
+```text
+.nusa-forge/agents/<nama>.md
+```
+
+```markdown
+---
+name: reviewer
+description: baca saja, tanpa edit
+tools: read_file, grep
+max_iterations: 8
+mcp: false
+---
+
+You are a reviewer. Baca kode lalu laporkan temuan.
+```
+
+- `tools` membatasi tool yang boleh dipakai (allowlist).
+- `max_iterations` membatasi putaran agent.
+- `mcp: true` mengizinkan subagent memakai server MCP dari config.
+- Isi body file menjadi system prompt subagent.
+
+Agent utama memanggil subagent lewat tool:
+
+| Tool           | Fungsi                                                                              |
+| -------------- | ----------------------------------------------------------------------------------- |
+| `task`         | jalankan subagent; `background: true` tidak ditunggu, `fork: true` mewarisi history |
+| `send_message` | kirim pesan ke subagent background yang sedang berjalan                             |
+| `list_agents`  | daftar subagent sesi ini dan statusnya                                              |
+| `cancel_agent` | hentikan subagent yang berjalan                                                     |
+
+Subagent selalu memakai model sesi induk, dan nesting dibatasi dua level. Slash command terkait:
+
+```text
+/agents
+/agents cancel <nama>
+```
+
 ## MCP (Model Context Protocol)
 
 MCP atau Model Context Protocol adalah protokol yang memungkinkan aplikasi AI terhubung dengan tools dan layanan eksternal melalui standar komunikasi yang sama.
@@ -323,6 +366,7 @@ Dokumentasi protokol: https://modelcontextprotocol.io/
 | `/level [low\|high]`     | lihat atau ganti level                           |
 | `/skill <nama>`          | muat skill                                       |
 | `/skills`                | daftar skill                                     |
+| `/agents`                | daftar definisi subagent & subagent sesi ini     |
 | `/system [teks]`         | lihat atau set system prompt                     |
 | `/shell [on\|off]`       | lihat atau ubah izin shell                       |
 | `/tools`                 | daftar tool aktif                                |
