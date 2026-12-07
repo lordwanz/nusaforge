@@ -94,6 +94,16 @@ export function guessContextLimit(model: string): number {
   return 128_000;
 }
 
+export function buildDefaultSystemPrompt(cwd: string, platform: string): string {
+  return (
+    `Nusa Forge, CLI coding agent. cwd: ${cwd} (${platform}).\n` +
+    `- Ponytail style: straight to the point, zero filler, no unrequested code or refactors; save tokens.\n` +
+    `- Never guess files, symbols, or APIs: inspect with find_files/grep/read_file first, use minimal edit_file, verify via shell (tests/typecheck).\n` +
+    `- Change Impact Predictor: before editing shared code/types/APIs, grep all callers and trace downstream blast radius (modules, contracts, tests).\n` +
+    `- Time-Travel Debugging: for regressions/bugs, trace state timeline and git history (git log/diff/blame) to isolate the exact breaking transition before patching.`
+  );
+}
+
 export class Agent {
   private client: LLMClient;
   private tools: ToolRegistry;
@@ -135,11 +145,7 @@ export class Agent {
     this.tokenBudget = config.tokenBudget;
     const sys =
       config.systemPrompt ??
-      `You are Nusa Forge, an expert CLI AI coding agent.\n` +
-        `Workspace cwd: ${process.cwd()} (platform: ${process.platform}).\n` +
-        `Workflow: inspect codebase with find_files, grep, and read_file before editing; ` +
-        `prefer edit_file for targeted edits and write_file for new files; ` +
-        `use shell (if enabled) to run typecheck/tests/builds to verify your work. Be concise and accurate.`;
+      buildDefaultSystemPrompt(process.cwd(), process.platform);
     this.messages = [{ role: "system", content: sys }];
     // aturan project tidak ikut ditimpa oleh --system, /system, atau skill
     this.repoRules = renderContextFiles(discoverContextFiles(process.cwd()));
@@ -383,11 +389,12 @@ export class Agent {
   private async chatWithOverflowRetry(
     schema: unknown[],
     signal?: AbortSignal,
-    onDelta?: (chunk: string) => void
+    onDelta?: (chunk: string) => void,
+    onReasoning?: (chunk: string) => void
   ): Promise<ChatResult> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.client.chatWithUsage(this.model, this.requestMessages(), schema, signal, onDelta);
+        return await this.client.chatWithUsage(this.model, this.requestMessages(), schema, signal, onDelta, onReasoning);
       } catch (e) {
         if (attempt >= 3 || !isContextOverflowError(e) || !this.shrinkContext()) throw e;
         console.error(
@@ -401,7 +408,8 @@ export class Agent {
     userInput: string,
     onToolCall?: (line: string) => void,
     signal?: AbortSignal,
-    onDelta?: (chunk: string) => void
+    onDelta?: (chunk: string) => void,
+    onReasoning?: (chunk: string) => void
   ): Promise<string> {
     const savedLen = this.messages.length;
     this.messages.push({ role: "user", content: userInput });
@@ -414,7 +422,7 @@ export class Agent {
       for (let i = 0; i < maxIter; i++) {
         if (signal?.aborted) throw new Error("aborted");
         this.drainInbox();
-        const { message: reply, usage, rateLimit } = await this.chatWithOverflowRetry(schema, signal, onDelta);
+        const { message: reply, usage, rateLimit } = await this.chatWithOverflowRetry(schema, signal, onDelta, onReasoning);
         if (rateLimit) this.lastRateLimit = rateLimit;
         turn.requests += 1;
         if (usage) {

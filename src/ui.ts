@@ -118,6 +118,45 @@ function truncateVisible(s: string, maxCols: number): string {
   return out + "…" + (hadAnsi ? "\x1b[0m" : "");
 }
 
+/** Bungkus string per lebar kolom terminal tanpa merusak ANSI escape sequence */
+export function wrapAnsiLine(s: string, maxCols: number): string[] {
+  if (maxCols <= 1 || displayWidth(s) <= maxCols) return [s];
+
+  const ansiRe = /\x1b\[[0-9;]*m/g;
+  const out: string[] = [];
+  let line = "";
+  let vis = 0;
+  let idx = 0;
+  let activeAnsi = "";
+
+  while (idx < s.length) {
+    ansiRe.lastIndex = idx;
+    const m = ansiRe.exec(s);
+    if (m && m.index === idx) {
+      const code = m[0];
+      line += code;
+      activeAnsi = code === "\x1b[0m" ? "" : activeAnsi + code;
+      idx += code.length;
+      continue;
+    }
+
+    const cp = s.codePointAt(idx) ?? 0;
+    const ch = String.fromCodePoint(cp);
+    const w = charDisplayWidth(cp);
+    if (vis > 0 && vis + w > maxCols) {
+      out.push(activeAnsi ? line + "\x1b[0m" : line);
+      line = activeAnsi;
+      vis = 0;
+    }
+    line += ch;
+    vis += w;
+    idx += ch.length;
+  }
+
+  out.push(line);
+  return out;
+}
+
 /** Box drawing helpers (mendukung mode fullWidth mengikuti lebar terminal) */
 export function box(
   lines: string[],
@@ -292,7 +331,7 @@ export function format(args: unknown[]): string {
 
 /** Baris petunjuk di dalam kotak input */
 export function inputHint(agent: Agent): string {
-  return ["ketik / untuk menu", "enter kirim", "/mcp", "/skills", "/level " + agent.getModelLevel()].join(" · ");
+  return ["ctrl+p menu", "enter kirim", `level: ${agent.getModelLevel().toUpperCase()}`].join(" · ");
 }
 
 export interface SlashCommandItem {
@@ -363,6 +402,115 @@ export function renderPickerPopup(
   });
 
   return [top, ...body, bot];
+}
+
+export interface ModalPopupOptions {
+  title: string;
+  items: PickerItem[];
+  selectedIdx: number;
+  maxVisible?: number;
+  query?: string;
+  filterable?: boolean;
+  hint?: string;
+}
+
+function modalBoxLines(
+  rawTitle: string,
+  sections: string[][],
+  hint: string,
+  modalW: number
+): { lines: string[]; width: number } {
+  const innerW = modalW - 2;
+  const safeTitle = displayWidth(rawTitle) > innerW - 4
+    ? truncateVisible(rawTitle, Math.max(6, innerW - 4))
+    : rawTitle;
+  const titleStyled = theme.title(safeTitle);
+  const titleLen = displayWidth(titleStyled);
+  const topDashes = Math.max(1, innerW - titleLen - 3);
+  const top = `${theme.accent("╭─")} ${titleStyled} ${theme.accent("─".repeat(topDashes) + "╮")}`;
+  const sep = theme.border(`├${"─".repeat(innerW)}┤`);
+  const bot = theme.accent(`╰${"─".repeat(innerW)}╯`);
+
+  const padRow = (content: string): string => {
+    const fitted = displayWidth(content) > innerW - 2 ? truncateVisible(content, innerW - 2) : content;
+    const pad = " ".repeat(Math.max(0, innerW - 2 - displayWidth(fitted)));
+    return `${theme.accent("│")} ${fitted}${pad} ${theme.accent("│")}`;
+  };
+
+  const lines: string[] = [top];
+  sections.forEach((sec, idx) => {
+    if (idx > 0) lines.push(sep);
+    for (const l of sec) lines.push(padRow(l));
+  });
+  lines.push(sep);
+  lines.push(padRow(theme.muted(hint)));
+  lines.push(bot);
+  return { lines, width: modalW };
+}
+
+/** Render jendela modal teks (viewer / editor / input) melayang di tengah layar */
+export function renderTextModal(opts: {
+  title: string;
+  bodyLines: string[];
+  hint: string;
+  width?: number;
+}): { lines: string[]; width: number } {
+  const cols = termWidth();
+  const modalW = Math.min(opts.width ?? Math.min(82, Math.max(36, cols - 6)), Math.max(24, cols - 2));
+  return modalBoxLines(opts.title, [opts.bodyLines], opts.hint, modalW);
+}
+
+/** Render jendela modal melayang di tengah layar (seperti popup dialog) */
+export function renderModalPopup(opts: ModalPopupOptions): {
+  lines: string[];
+  width: number;
+} {
+  const cols = termWidth();
+  const modalW = Math.min(Math.min(72, Math.max(36, cols - 6)), Math.max(24, cols - 2));
+  const innerW = modalW - 2;
+  const count = Math.min(Math.max(1, opts.items.length), Math.max(1, opts.maxVisible ?? 10));
+  const clamped = Math.max(0, Math.min(opts.selectedIdx, Math.max(0, opts.items.length - 1)));
+
+  let start = 0;
+  if (opts.items.length > count) {
+    start = Math.max(0, Math.min(clamped - Math.floor(count / 2), opts.items.length - count));
+  }
+  const visible = opts.items.slice(start, start + count);
+
+  const counter = opts.items.length > 0 ? `${clamped + 1}/${opts.items.length}` : "0/0";
+  const sections: string[][] = [];
+
+  if (opts.filterable) {
+    const qText = opts.query ? theme.text(opts.query) : theme.muted("ketik untuk mencari…");
+    sections.push([`${theme.gold("⌕")} ${qText}`]);
+  }
+
+  if (visible.length === 0) {
+    sections.push([theme.muted("  (tidak ada hasil yang cocok)")]);
+  } else {
+    const labelColW = Math.min(
+      28,
+      Math.max(12, ...visible.map((it) => displayWidth(it.label) + 2))
+    );
+    const listRows = visible.map((item, i) => {
+      const idx = start + i;
+      const isSel = idx === clamped;
+      const labelFit = displayWidth(item.label) > labelColW - 2
+        ? truncateVisible(item.label, labelColW - 2)
+        : item.label;
+      const labelPad = labelFit + " ".repeat(Math.max(0, labelColW - displayWidth(labelFit)));
+      const descMax = Math.max(4, innerW - 4 - labelColW - 1);
+      const descFit = displayWidth(item.desc) > descMax ? truncateVisible(item.desc, descMax) : item.desc;
+
+      return isSel
+        ? `${theme.brand("▸")} ${chalk.bgHex("#3a1f16").hex(PALETTE.gold).bold(labelPad)} ${theme.text(descFit)}`
+        : `  ${theme.cmd(labelPad)} ${theme.muted(descFit)}`;
+    });
+    sections.push(listRows);
+  }
+
+  const hint = opts.hint ?? (opts.filterable ? "↑↓ pilih · ketik cari · Enter jalan · Esc tutup" : "↑↓ pilih · Enter konfirmasi · Esc tutup");
+  return modalBoxLines(`${opts.title} (${counter})`, sections, hint, modalW);
 }
 
 /** Render pop-up daftar slash command di atas kotak input */
@@ -784,6 +932,10 @@ export class StickyScreen {
   private cursorRow = 1;
   /** true bila isi layar masih utuh (belum dipotong terminal) */
   private intact = false;
+  private inStream = false;
+  private cursorInStream = false;
+  private streamLine = "";
+  private streamLineWidth = 0;
   /** dipanggil saat ukuran terminal berubah: pemilik layar menghitung ulang kotak dan menggambar */
   onLayout: (() => void) | null = null;
   private timer?: ReturnType<typeof setInterval>;
@@ -823,6 +975,8 @@ export class StickyScreen {
 
   /** Cetak baris ke region atas; baris berikutnya menempel di atas input setelah region penuh */
   write(text: string): void {
+    this.endStream();
+    this.cursorInStream = false;
     // tab diperlebar agar hitungan lebar baris sama dengan tampilan terminal
     const lines = text.split("\n").map((l) => l.replace(/\t/g, "    "));
     if (!this.active) {
@@ -844,15 +998,153 @@ export class StickyScreen {
     process.stdout.write(out);
 
     for (const raw of lines) {
-      this.screen.push(raw);
-      for (let k = 1; k < Math.ceil(displayWidth(raw) / width); k++) this.screen.push("");
+      const wrapped = wrapAnsiLine(raw, width);
+      for (const wline of wrapped) this.screen.push(wline);
     }
     // shortcut: isi layar hanya untuk redraw saat resize, 2000 baris terakhir cukup
     if (this.screen.length > 2000) this.screen.splice(0, this.screen.length - 2000);
   }
 
+  /** Stream teks bertahap ke region atas sambil menjaga posisi kursor dan buffer resize tetap sinkron */
+  stream(chunk: string): void {
+    if (!chunk) return;
+    if (!this.active) {
+      process.stdout.write(chunk);
+      return;
+    }
+    const width = termWidth();
+    const last = Math.max(1, this.top);
+    let out = "";
+    if (!this.inStream) {
+      this.inStream = true;
+      this.streamLine = "";
+      this.streamLineWidth = 0;
+      this.screen.push("");
+      const startRow = Math.min(Math.max(1, this.cursorRow), last);
+      out += `\x1b[${startRow};1H`;
+      if (this.cursorRow > last) {
+        out += "\n";
+        this.cursorRow = last;
+      }
+      out += "\x1b[K";
+      this.cursorInStream = true;
+    } else if (!this.cursorInStream) {
+      const row = Math.min(Math.max(1, this.cursorRow), last);
+      const col = (this.streamLineWidth % width) + 1;
+      out += `\x1b[${row};${col}H`;
+      this.cursorInStream = true;
+    }
+
+    const parts = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "").split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) {
+        this.finalizeStreamLine(width);
+        out += "\r\n";
+        if (this.cursorRow < last) this.cursorRow++;
+        this.streamLine = "";
+        this.streamLineWidth = 0;
+        this.screen.push("");
+      }
+      const part = parts[i].includes("\t") ? parts[i].replace(/\t/g, "    ") : parts[i];
+      if (part.length > 0) {
+        const prevRows = Math.max(1, Math.ceil(this.streamLineWidth / width));
+        this.streamLine += part;
+        this.streamLineWidth += displayWidth(part);
+        const newRows = Math.max(1, Math.ceil(this.streamLineWidth / width));
+        if (newRows > prevRows) {
+          this.cursorRow = Math.min(this.cursorRow + (newRows - prevRows), last);
+        }
+        this.screen[this.screen.length - 1] = this.streamLine;
+        out += part;
+      }
+    }
+    if (out) process.stdout.write(out);
+  }
+
+  /** Tutup sesi streaming jika aktif agar output berikutnya mulai di baris baru */
+  endStream(): void {
+    if (!this.inStream) return;
+    this.inStream = false;
+    this.cursorInStream = false;
+    if (!this.active) {
+      this.streamLine = "";
+      this.streamLineWidth = 0;
+      return;
+    }
+    const width = termWidth();
+    const last = Math.max(1, this.top);
+    if (this.streamLine.length > 0) {
+      this.finalizeStreamLine(width);
+      process.stdout.write("\r\n");
+      if (this.cursorRow < last) this.cursorRow++;
+    } else if (this.screen.length > 0 && this.screen[this.screen.length - 1] === "") {
+      this.screen.pop();
+    }
+    this.streamLine = "";
+    this.streamLineWidth = 0;
+  }
+
+  private finalizeStreamLine(width: number): void {
+    const wrapped = wrapAnsiLine(this.streamLine, width);
+    if (this.screen.length > 0) {
+      this.screen[this.screen.length - 1] = wrapped[0] ?? "";
+    } else {
+      this.screen.push(wrapped[0] ?? "");
+    }
+    for (let k = 1; k < wrapped.length; k++) this.screen.push(wrapped[k]);
+    if (this.screen.length > 2000) this.screen.splice(0, this.screen.length - 2000);
+  }
+
+  /** Gambar baris spinner sementara di posisi kursor region atas tanpa masuk buffer riwayat */
+  renderSpinner(text: string): void {
+    if (!this.active) return;
+    this.cursorInStream = false;
+    const last = Math.max(1, this.top);
+    let row = this.cursorRow;
+    if (row > last) {
+      process.stdout.write(`\x1b[${last};1H\n`);
+      this.cursorRow = last;
+      row = last;
+    }
+    process.stdout.write(`\x1b[${row};1H\x1b[2K${text}`);
+  }
+
+  /** Bersihkan baris spinner sementara di region atas */
+  clearSpinner(): void {
+    if (!this.active) return;
+    this.cursorInStream = false;
+    const last = Math.max(1, this.top);
+    const row = Math.min(Math.max(1, this.cursorRow), last);
+    process.stdout.write(`\x1b[${row};1H\x1b[2K\x1b[${row};1H`);
+  }
+
+  /** Tandai layar agar digambar ulang utuh dari buffer pada paint() berikutnya */
+  invalidate(): void {
+    this.intact = false;
+  }
+
+  /** Gambar overlay modal di posisi absolut dengan area bersih tanpa keluar batas atas/bawah */
+  drawOverlay(lines: string[], topRow: number, leftCol: number): void {
+    if (!this.active) return;
+    this.cursorInStream = false;
+    let out = "\x1b[?25l";
+    const last = Math.max(1, this.top);
+    const startRow = Math.max(1, Math.min(topRow, Math.max(1, last - lines.length + 1)));
+    const startCol = Math.max(1, leftCol);
+    for (let r = 1; r <= last; r++) {
+      out += `\x1b[${r};1H\x1b[2K`;
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const r = startRow + i;
+      if (r > last) break;
+      out += `\x1b[${r};${startCol}H${lines[i]}`;
+    }
+    process.stdout.write(out);
+  }
+
   /** Render status + input di bawah, kursor ke posisi ketik */
   paint(bottom: string[], cursorLine: number, cursorCol: number): void {
+    this.cursorInStream = false;
     if (!this.active) {
       process.stdout.write(bottom.join("\n") + "\n");
       return;
@@ -887,10 +1179,12 @@ export class StickyScreen {
     this.intact = true;
     const room = Math.max(0, this.rows - bottom.length);
     const width = termWidth();
-    const frame = this.screen.slice(-room);
+    const frame = this.screen
+      .slice(-room)
+      .flatMap((line) => (displayWidth(line) > width ? wrapAnsiLine(line, width) : [line]))
+      .slice(-room);
     frame.forEach((line, i) => {
-      const fitted = displayWidth(line) > width ? truncateVisible(line, width) : line;
-      out += `\x1b[${i + 1};1H\x1b[K${fitted}`;
+      out += `\x1b[${i + 1};1H\x1b[K${line}`;
     });
     for (let i = frame.length; i < room; i++) out += `\x1b[${i + 1};1H\x1b[K`;
     // frame penuh: baris terakhir masih terisi, tandai agar write menggulir dulu
@@ -934,38 +1228,65 @@ export function spinner(msg: string): {
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   let i = 0;
   const start = Date.now();
-  // di layar tetap tidak ada baris yang bisa ditimpa: animasi dibuang, cukup tool log
   const sticky = screen?.isActive === true;
-  const isTTY = process.stdout.isTTY && !sticky;
+  const isTTY = process.stdout.isTTY;
+  let stopped = false;
+  let visible = false;
 
-  const render = () => {
+  const formatFrame = () => {
     const elapsed = ((Date.now() - start) / 1000).toFixed(1);
     const frame = chalk.hex(PALETTE.flame[i % PALETTE.flame.length])(
       frames[i % frames.length]
     );
     i++;
-    process.stdout.write(
-      `\r\x1b[2K  ${frame} ${theme.text(msg)} ${theme.muted(`(${elapsed}s)`)}`
-    );
+    return `  ${frame} ${theme.text(msg)} ${theme.muted(`(${elapsed}s)`)}`;
   };
 
-  const timer = isTTY ? setInterval(render, 80) : null;
+  const render = () => {
+    if (stopped) return;
+    const line = formatFrame();
+    if (sticky && screen?.isActive) {
+      screen.renderSpinner(line);
+      visible = true;
+    } else if (isTTY) {
+      process.stdout.write(`\r\x1b[2K${line}`);
+      visible = true;
+    }
+  };
+
+  if (isTTY) render();
+  let timer: ReturnType<typeof setInterval> | null = isTTY ? setInterval(render, 80) : null;
 
   return {
     log(line: string) {
-      if (sticky) {
+      if (sticky && screen?.isActive) {
+        if (visible) {
+          screen.clearSpinner();
+          visible = false;
+        }
         console.log(line);
+        if (!stopped) render();
       } else if (isTTY) {
         process.stdout.write(`\r\x1b[2K${line}\n`);
-        render();
+        if (!stopped) render();
       } else {
         console.error(line);
       }
     },
     stop(final?: string) {
+      if (stopped) return;
+      stopped = true;
       if (timer) {
         clearInterval(timer);
-        process.stdout.write("\r\x1b[2K");
+        timer = null;
+      }
+      if (visible) {
+        visible = false;
+        if (sticky && screen?.isActive) {
+          screen.clearSpinner();
+        } else if (isTTY) {
+          process.stdout.write("\r\x1b[2K");
+        }
       }
       if (final) console.log(final);
     },

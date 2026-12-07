@@ -45,6 +45,8 @@ export class LLMClient {
   private apiKey: string;
   private promptCacheEnabled = true;
   private responseCache = new Map<string, { result: ChatResult; expiresAt: number }>();
+  private modelsCache?: { list: ProviderModel[]; expiresAt: number };
+  private modelsInFlight?: Promise<ProviderModel[]>;
 
   constructor(baseUrl: string, apiKey: string) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
@@ -61,7 +63,8 @@ export class LLMClient {
     messages: Message[],
     tools?: unknown[],
     signal?: AbortSignal,
-    onDelta?: (chunk: string) => void
+    onDelta?: (chunk: string) => void,
+    onReasoning?: (chunk: string) => void
   ): Promise<ChatResult> {
     const cacheKey = JSON.stringify({ model, messages, tools: tools ?? [] });
     const cached = this.getCachedResponse(cacheKey);
@@ -70,13 +73,13 @@ export class LLMClient {
       return cached;
     }
 
-    const res = await this.sendChatRequest(model, messages, tools, signal, Boolean(onDelta));
+    const res = await this.sendChatRequest(model, messages, tools, signal, Boolean(onDelta || onReasoning));
     const rateLimit = parseRateLimit(res.headers);
     const contentType = res.headers.get("content-type") ?? "";
 
     let result: ChatResult;
-    if (onDelta && contentType.includes("text/event-stream") && res.body) {
-      result = await parseSseStream(res.body, onDelta, rateLimit);
+    if ((onDelta || onReasoning) && contentType.includes("text/event-stream") && res.body) {
+      result = await parseSseStream(res.body, onDelta ?? (() => {}), rateLimit, onReasoning);
     } else {
       let data: any;
       try {
@@ -99,6 +102,13 @@ export class LLMClient {
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
         out.tool_calls = msg.tool_calls;
       }
+      const reasoningText =
+        typeof msg.reasoning_content === "string"
+          ? msg.reasoning_content
+          : typeof msg.reasoning === "string"
+            ? msg.reasoning
+            : "";
+      if (onReasoning && reasoningText) onReasoning(reasoningText);
       if (onDelta && out.content) onDelta(out.content);
       result = { message: out, usage: parseUsage(data?.usage), rateLimit };
     }
@@ -116,6 +126,7 @@ export class LLMClient {
   ): Promise<Response> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      ...(stream ? { Accept: "text/event-stream", "Cache-Control": "no-cache" } : {}),
     };
     if (this.apiKey && this.apiKey !== "local") {
       headers.Authorization = `Bearer ${this.apiKey}`;
@@ -213,16 +224,31 @@ export class LLMClient {
 
   /** Daftar semua model dari GET /models (id asli + context window bila tersedia) */
   async listAvailableModels(): Promise<ProviderModel[]> {
-    const headers: Record<string, string> = {};
-    if (this.apiKey && this.apiKey !== "local") {
-      headers.Authorization = `Bearer ${this.apiKey}`;
+    if (this.modelsCache && this.modelsCache.expiresAt > Date.now()) {
+      return this.modelsCache.list;
     }
-    const res = await fetch(`${this.baseUrl}/models`, {
-      headers,
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw new Error(`models ${res.status}`);
-    return parseModelList(await res.json());
+    if (this.modelsInFlight) return this.modelsInFlight;
+
+    this.modelsInFlight = (async () => {
+      const headers: Record<string, string> = {};
+      if (this.apiKey && this.apiKey !== "local") {
+        headers.Authorization = `Bearer ${this.apiKey}`;
+      }
+      const res = await fetch(`${this.baseUrl}/models`, {
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`models ${res.status}`);
+      const list = parseModelList(await res.json());
+      this.modelsCache = { list, expiresAt: Date.now() + 5 * 60_000 };
+      return list;
+    })();
+
+    try {
+      return await this.modelsInFlight;
+    } finally {
+      this.modelsInFlight = undefined;
+    }
   }
 }
 
@@ -427,7 +453,8 @@ function withPromptCache(messages: Message[]): unknown[] {
 async function parseSseStream(
   body: ReadableStream<Uint8Array>,
   onDelta: (chunk: string) => void,
-  rateLimit?: RateLimitInfo
+  rateLimit?: RateLimitInfo,
+  onReasoning?: (chunk: string) => void
 ): Promise<ChatResult> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -458,6 +485,15 @@ async function parseSseStream(
     const delta = data?.choices?.[0]?.delta;
     if (!delta) return;
     if (delta.role) role = delta.role;
+    const reasoningChunk =
+      typeof delta.reasoning_content === "string"
+        ? delta.reasoning_content
+        : typeof delta.reasoning === "string"
+          ? delta.reasoning
+          : "";
+    if (reasoningChunk.length > 0 && onReasoning) {
+      onReasoning(reasoningChunk);
+    }
     if (typeof delta.content === "string" && delta.content.length > 0) {
       content += delta.content;
       onDelta(delta.content);
@@ -482,11 +518,13 @@ async function parseSseStream(
     const { done, value } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
+    let pos = 0;
     let nl: number;
-    while ((nl = buf.indexOf("\n")) !== -1) {
-      processLine(buf.slice(0, nl));
-      buf = buf.slice(nl + 1);
+    while ((nl = buf.indexOf("\n", pos)) !== -1) {
+      processLine(buf.slice(pos, nl));
+      pos = nl + 1;
     }
+    if (pos > 0) buf = buf.slice(pos);
   }
   if (buf.trim()) processLine(buf);
 

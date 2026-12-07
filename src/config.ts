@@ -112,6 +112,28 @@ export function saveConfig(cfg: Config): string {
   return path;
 }
 
+/** Perbarui sebagian field di config.json tanpa menimpa field lain */
+export function updateConfig(patch: Partial<Config>): string {
+  const path = configPath();
+  let base: Record<string, unknown> = {};
+  if (existsSync(path)) {
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf8"));
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        base = raw as Record<string, unknown>;
+      }
+    } catch {
+      base = {};
+    }
+  } else {
+    base = { ...loadConfig() };
+  }
+  const next = { ...base, ...patch };
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(next, null, 2) + "\n", "utf8");
+  return path;
+}
+
 export function deleteConfig(): void {
   const path = configPath();
   if (existsSync(path)) unlinkSync(path);

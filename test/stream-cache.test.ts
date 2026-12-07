@@ -76,6 +76,34 @@ describe("streaming & caching", () => {
     expect(res.usage?.cachedTokens).toBe(80);
   });
 
+  test("SSE stream meneruskan reasoning_content / reasoning ke onReasoning", async () => {
+    handler = () => {
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", reasoning_content: "pikir " } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning: "dulu" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "jawab" } }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ].join("");
+      return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+    };
+
+    const client = new LLMClient(baseUrl, "test");
+    const thinking: string[] = [];
+    const chunks: string[] = [];
+    const res = await client.chatWithUsage(
+      "test-model",
+      [{ role: "user", content: "hi" }],
+      undefined,
+      undefined,
+      (c) => chunks.push(c),
+      (r) => thinking.push(r)
+    );
+
+    expect(thinking.join("")).toBe("pikir dulu");
+    expect(chunks.join("")).toBe("jawab");
+    expect(res.message.content).toBe("jawab");
+  });
+
   test("prompt cache fallback otomatis saat ditolak, dan response cache menghemat token", async () => {
     let hits = 0;
     handler = (_req, body) => {

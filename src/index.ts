@@ -7,8 +7,8 @@ import { Writable } from "node:stream";
 import { dirname } from "node:path";
 import chalk from "chalk";
 
-import { Agent, isModelLevel, type ModelLevel } from "./agent";
-import { Config, loadConfig, configPath, configExists } from "./config";
+import { Agent, buildDefaultSystemPrompt, isModelLevel, type ModelLevel } from "./agent";
+import { Config, loadConfig, configPath, configExists, updateConfig } from "./config";
 import {
   mcpConfigPath,
   saveGlobalMcpServer,
@@ -17,7 +17,7 @@ import {
 } from "./mcp";
 import { runSetup } from "./setup";
 import { checkForUpdate, installUpdate } from "./update";
-import { listSkills, readSkill, createSkill } from "./skills";
+import { listSkills, readSkill, createSkill, installExternalSkill } from "./skills";
 import { listAgents } from "./agents";
 import { Orchestrator } from "./orchestrator";
 import { theme } from "./theme";
@@ -260,10 +260,19 @@ function suggestSlash(cmd: string): string | undefined {
   return best;
 }
 
+/** Promise koneksi MCP di background agar startup chat instan namun tool siap saat turn berjalan */
+let mcpReadyPromise: Promise<unknown> | undefined;
+
 async function runTurn(agent: Agent, text: string): Promise<void> {
   const sp = ui.spinner("thinking…");
+  let thinkingStarted = false;
+  let thinkingEnded = false;
   let started = false;
   try {
+    if (mcpReadyPromise && agent.getModelLevel() !== "low") {
+      await mcpReadyPromise;
+      mcpReadyPromise = undefined;
+    }
     const out = await agent.run(
       text,
       (logLine) => sp.log(logLine),
@@ -272,12 +281,27 @@ async function runTurn(agent: Agent, text: string): Promise<void> {
         if (!started) {
           started = true;
           sp.stop();
+          if (thinkingStarted && !thinkingEnded) {
+            thinkingEnded = true;
+            screen.endStream();
+          }
           ui.printResponseHeader(agent);
         }
-        process.stdout.write(chunk);
+        screen.stream(chunk);
+      },
+      (reasoningChunk) => {
+        if (started) return;
+        if (!thinkingStarted) {
+          thinkingStarted = true;
+          sp.stop();
+          console.log();
+          console.log(theme.muted("  💭 thinking…"));
+        }
+        screen.stream(theme.muted(reasoningChunk));
       }
     );
     sp.stop();
+    screen.endStream();
     if (started) {
       console.log();
       ui.printResponseFooter(agent);
@@ -286,7 +310,8 @@ async function runTurn(agent: Agent, text: string): Promise<void> {
     }
   } catch (e: any) {
     sp.stop();
-    if (started) console.log();
+    screen.endStream();
+    if (started || thinkingStarted) console.log();
     console.error(`\n${chalk.red("✗ error:")} ${e.message}\n`);
   }
 }
@@ -372,6 +397,7 @@ async function pickStickyOption<T>(
     initialIndex?: number;
     filterable?: boolean;
     hint?: string;
+    onInspect?: (val: T) => Promise<void>;
   }
 ): Promise<T | undefined> {
   if (!input.isTTY || !screen.isActive || opts.items.length === 0) return undefined;
@@ -392,31 +418,34 @@ async function pickStickyOption<T>(
     const paint = () => {
       const list = filtered();
       if (idx >= list.length) idx = Math.max(0, list.length - 1);
-      const box = inputBox(query, query.length, opts.hint ?? (filterable ? "ketik untuk filter · ↑↓ pilih · Enter konfirmasi · Esc batal" : "↑↓ / ←→ pilih · Enter konfirmasi · Esc batal"));
       const rows = process.stdout.rows ?? 24;
-      const maxPopupRows = Math.max(3, rows - box.lines.length - 5);
-      const popupLines =
-        list.length > 0
-          ? ui.renderPickerPopup(
-              opts.title,
-              filterable ? "↑↓ pilih · Enter · Esc" : "↑↓ pilih · Enter · Esc",
-              list.map((it) => ({ label: it.label, desc: it.desc })),
-              idx,
-              Math.min(8, maxPopupRows)
-            )
-          : ui.renderPickerPopup(opts.title, "Esc batal", [{ label: "(tidak cocok)", desc: "ubah kata kunci filter" }], 0, 1);
-
+      const cols = ui.termWidth();
+      const maxVisible = Math.max(3, Math.min(10, rows - 12));
+      const modal = ui.renderModalPopup({
+        title: opts.title,
+        items: list.map((it) => ({ label: it.label, desc: it.desc })),
+        selectedIdx: idx,
+        maxVisible,
+        query,
+        filterable,
+        hint: opts.hint,
+      });
+      const box = inputBox("", 0, ui.inputHint(agent));
       screen.paint(
-        [ui.makeStatusBar(agent), ...popupLines, ...box.lines],
-        1 + popupLines.length + box.cursorLine,
+        [ui.makeStatusBar(agent), ...box.lines],
+        1 + box.cursorLine,
         box.cursorCol
       );
+      const topRow = Math.max(2, Math.floor((rows - modal.lines.length) / 2) + 1);
+      const leftCol = Math.max(1, Math.floor((cols - modal.width) / 2) + 1);
+      screen.drawOverlay(modal.lines, topRow, leftCol);
     };
 
     const prevOnLayout = screen.onLayout;
     const finish = (val: T | undefined) => {
       activePickerHandler = undefined;
       screen.onLayout = prevOnLayout;
+      screen.invalidate();
       resolve(val);
     };
 
@@ -433,6 +462,13 @@ async function pickStickyOption<T>(
       }
       if (key?.name === "return" || key?.name === "enter") {
         finish(list[idx]?.value);
+        return;
+      }
+      if (key?.name === "tab" && opts.onInspect) {
+        const picked = list[idx]?.value;
+        if (picked !== undefined) {
+          void opts.onInspect(picked).then(() => paint());
+        }
         return;
       }
       if (key?.name === "up" || (!filterable && key?.name === "left")) {
@@ -467,13 +503,24 @@ async function pickStickyOption<T>(
   });
 }
 
-async function openModelPicker(agent: Agent): Promise<void> {
+/** Notifikasi singkat di area input agar update setting/slash tidak mengotori riwayat chat */
+let transientNotice: string | undefined;
+
+function setNotice(msg: string | undefined): void {
+  if (screen.isActive) {
+    transientNotice = msg;
+  } else if (msg) {
+    console.log(msg);
+  }
+}
+
+async function openModelPicker(agent: Agent, cfg: Config): Promise<void> {
   const sp = ui.spinner("mengambil daftar model dari provider…");
   try {
     const models = await agent.fetchAvailableModels();
     sp.stop();
     if (models.length === 0) {
-      console.log(`model: ${theme.gold(agent.getModel())} ${chalk.dim("(provider tidak mengembalikan daftar /models)")}`);
+      setNotice(`model: ${theme.gold(agent.getModel())} ${chalk.dim("(daftar /models kosong)")}`);
       return;
     }
     const cur = agent.getModel();
@@ -490,18 +537,422 @@ async function openModelPicker(agent: Agent): Promise<void> {
     });
     if (picked) {
       agent.setModel(picked);
-      console.log(`${chalk.green("✓")} model → ${theme.gold(picked)}`);
+      cfg.model = picked;
+      updateConfig({ model: picked });
+      setNotice(`${chalk.green("✓")} model → ${theme.gold(picked)}`);
     } else {
-      console.log(chalk.dim("pemilihan model dibatalkan"));
+      setNotice(undefined);
     }
   } catch (e: any) {
     sp.stop();
-    console.log(`model: ${theme.gold(agent.getModel())} · level: ${theme.accent(agent.getModelLevel())}`);
-    console.log(chalk.dim(`(gagal mengambil /models: ${e.message}; pakai /model <nama>)`));
+    setNotice(chalk.dim(`gagal ambil /models: ${e.message}`));
   }
 }
 
-async function openLevelPicker(agent: Agent): Promise<void> {
+interface PaletteAction {
+  cmd: string;
+  label: string;
+  desc: string;
+  needsArg?: boolean;
+}
+
+const COMMAND_MENU: PaletteAction[] = [
+  { cmd: "/model", label: "Ganti Model", desc: "pilih model AI dari provider" },
+  { cmd: "/level", label: "Level Model", desc: "atur level: low, medium, high" },
+  { cmd: "/status", label: "Status", desc: "info provider, model, workspace & session" },
+  { cmd: "/limits", label: "Sisa Limit", desc: "cek context, rate limit API & budget" },
+  { cmd: "/usage", label: "Token Usage", desc: "detail pemakaian token & kecepatan" },
+  { cmd: "/mcp", label: "MCP Servers", desc: "daftar & status server MCP" },
+  { cmd: "/skills", label: "Skills", desc: "daftar skill aktif di workspace" },
+  { cmd: "/tools", label: "Tools", desc: "daftar tool coding aktif" },
+  { cmd: "/agents", label: "Agents", desc: "daftar subagent & status sesi" },
+  { cmd: "/history", label: "Riwayat Context", desc: "ringkasan pesan di context" },
+  { cmd: "/compact", label: "Padatkan History", desc: "ringkas history lama (simpan 3 turn)" },
+  { cmd: "/clear", label: "Bersihkan History", desc: "hapus semua history percakapan" },
+  { cmd: "/shell", label: "Status Shell", desc: "cek status shell tool" },
+  { cmd: "/system", label: "System Prompt", desc: "lihat & edit system prompt di popup" },
+  { cmd: "/save", label: "Simpan Transcript", desc: "simpan ke transcript.json" },
+  { cmd: "/limit", label: "Atur Limit", desc: "atur context, tokens, atau iter", needsArg: true },
+  { cmd: "/skill", label: "Muat Skill", desc: "muat skill ke system prompt", needsArg: true },
+  { cmd: "/setup", label: "Setup Wizard", desc: "jalankan ulang wizard konfigurasi" },
+  { cmd: "/update", label: "Cek Update", desc: "cek versi terbaru nusa-forge" },
+  { cmd: "/help", label: "Bantuan", desc: "tampilkan panduan perintah" },
+  { cmd: "/exit", label: "Keluar", desc: "keluar dari Nusa Forge" },
+];
+
+async function promptModalInput(
+  agent: Agent,
+  opts: { title: string; placeholder: string; initial?: string }
+): Promise<string | undefined> {
+  if (!input.isTTY || !screen.isActive) return undefined;
+  return await new Promise<string | undefined>((resolve) => {
+    let value = opts.initial ?? "";
+
+    const paint = () => {
+      const rows = process.stdout.rows ?? 24;
+      const cols = ui.termWidth();
+      const modalW = Math.min(72, Math.max(40, cols - 6));
+      const innerW = modalW - 4;
+      const displayVal = value
+        ? ui.wrapAnsiLine(value, innerW).slice(-1)[0] ?? value
+        : theme.muted(opts.placeholder);
+      const modal = ui.renderTextModal({
+        title: opts.title,
+        bodyLines: [`${theme.gold("❯")} ${displayVal}`],
+        hint: "Enter konfirmasi · Backspace hapus · Esc batal",
+        width: modalW,
+      });
+      const box = inputBox("", 0, ui.inputHint(agent));
+      screen.paint([ui.makeStatusBar(agent), ...box.lines], 1 + box.cursorLine, box.cursorCol);
+      const topRow = Math.max(2, Math.floor((rows - modal.lines.length) / 2) + 1);
+      const leftCol = Math.max(1, Math.floor((cols - modal.width) / 2) + 1);
+      screen.drawOverlay(modal.lines, topRow, leftCol);
+    };
+
+    const prevOnLayout = screen.onLayout;
+    const finish = (val: string | undefined) => {
+      activePickerHandler = undefined;
+      screen.onLayout = prevOnLayout;
+      screen.invalidate();
+      resolve(val);
+    };
+
+    screen.onLayout = paint;
+    activePickerHandler = (s, key) => {
+      if ((key?.ctrl && key.name === "c") || key?.name === "escape") {
+        finish(undefined);
+        return;
+      }
+      if (key?.name === "return" || key?.name === "enter") {
+        finish(value.trim() || undefined);
+        return;
+      }
+      if (key?.ctrl && key.name === "u") {
+        value = "";
+        paint();
+        return;
+      }
+      if (key?.name === "backspace") {
+        if (value.length > 0) {
+          value = value.slice(0, -1);
+          paint();
+        }
+        return;
+      }
+      if (typeof s === "string" && s.length > 0 && !key?.ctrl && !key?.meta && !/[\r\n\x00-\x1f\x7f]/.test(s)) {
+        value += s;
+        paint();
+      }
+    };
+
+    paint();
+  });
+}
+
+async function openSystemPromptEditor(agent: Agent, cfg: Config): Promise<void> {
+  if (!input.isTTY || !screen.isActive) {
+    const s = agent.systemPrompt();
+    console.log(s ? `system: ${chalk.dim(s)}` : "(system prompt kosong)");
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let text = agent.systemPrompt() ?? "";
+    let scroll = 0;
+
+    const paint = () => {
+      const rows = process.stdout.rows ?? 24;
+      const cols = ui.termWidth();
+      const modalW = Math.min(86, Math.max(44, cols - 6));
+      const textW = modalW - 4;
+      const wrapped = (text || " ").split(/\r?\n/).flatMap((l) => ui.wrapAnsiLine(l, textW));
+      const maxBody = Math.max(4, rows - 11);
+      const maxScroll = Math.max(0, wrapped.length - maxBody);
+      if (scroll > maxScroll) scroll = maxScroll;
+      const visible = wrapped.slice(scroll, scroll + maxBody);
+      const bodyLines = visible.map((l, idx) =>
+        idx === visible.length - 1 && scroll >= maxScroll ? `${theme.text(l)}${theme.gold("▌")}` : theme.text(l)
+      );
+
+      const modal = ui.renderTextModal({
+        title: `◆ Edit System Prompt (${text.length} chars)`,
+        bodyLines,
+        hint: "Ketik edit · Enter baris baru · Ctrl+S simpan · Ctrl+R default · Ctrl+U kosongkan · Esc batal",
+        width: modalW,
+      });
+      const box = inputBox("", 0, ui.inputHint(agent));
+      screen.paint([ui.makeStatusBar(agent), ...box.lines], 1 + box.cursorLine, box.cursorCol);
+      const topRow = Math.max(2, Math.floor((rows - modal.lines.length) / 2) + 1);
+      const leftCol = Math.max(1, Math.floor((cols - modal.width) / 2) + 1);
+      screen.drawOverlay(modal.lines, topRow, leftCol);
+    };
+
+    const prevOnLayout = screen.onLayout;
+    const finish = () => {
+      activePickerHandler = undefined;
+      screen.onLayout = prevOnLayout;
+      screen.invalidate();
+      resolve();
+    };
+
+    screen.onLayout = paint;
+    activePickerHandler = (s, key) => {
+      if ((key?.ctrl && key.name === "c") || key?.name === "escape") {
+        finish();
+        return;
+      }
+      if (key?.ctrl && key.name === "s") {
+        const next = text.trim();
+        if (next) {
+          agent.setSystemPrompt(next);
+          cfg.systemPrompt = next;
+          updateConfig({ systemPrompt: next });
+          setNotice(`${chalk.green("✓")} system prompt disimpan`);
+        }
+        finish();
+        return;
+      }
+      if (key?.ctrl && key.name === "r") {
+        text = buildDefaultSystemPrompt(process.cwd(), process.platform);
+        scroll = 9999;
+        paint();
+        return;
+      }
+      if (key?.ctrl && key.name === "u") {
+        text = "";
+        scroll = 0;
+        paint();
+        return;
+      }
+      if (key?.name === "up") {
+        if (scroll > 0) scroll--;
+        paint();
+        return;
+      }
+      if (key?.name === "down") {
+        scroll++;
+        paint();
+        return;
+      }
+      if (key?.name === "return" || key?.name === "enter") {
+        text += "\n";
+        scroll = 9999;
+        paint();
+        return;
+      }
+      if (key?.name === "backspace") {
+        if (text.length > 0) {
+          text = text.slice(0, -1);
+          paint();
+        }
+        return;
+      }
+      if (typeof s === "string" && s.length > 0 && !key?.ctrl && !key?.meta && !/[\x00-\x08\x0b-\x1f\x7f]/.test(s)) {
+        text += s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        scroll = 9999;
+        paint();
+      }
+    };
+
+    paint();
+  });
+}
+
+async function openMcpPicker(agent: Agent): Promise<void> {
+  const servers = agent.mcpStatuses();
+  const items: StickyPickerOption<string>[] = [
+    {
+      value: "__add__",
+      label: "+ Tambah MCP Server",
+      desc: "input URL (https://...) atau command lalu klik Add",
+    },
+    {
+      value: "__reload__",
+      label: "↻ Reload Semua MCP",
+      desc: "hubungkan ulang seluruh server MCP",
+    },
+    ...servers.map((s) => ({
+      value: s.name,
+      label: `${s.status === "connected" ? "●" : s.status === "error" ? "✗" : "○"} ${s.name}`,
+      desc: `${s.transport}: ${s.target}`,
+    })),
+  ];
+  const picked = await pickStickyOption(agent, {
+    title: "◆ MCP Servers",
+    items,
+    initialIndex: 0,
+    filterable: true,
+    hint: "↑↓ pilih · Enter tambah/toggle · Esc tutup",
+  });
+  if (!picked) return;
+
+  if (picked === "__reload__") {
+    const sp = ui.spinner("menghubungkan ulang MCP servers…");
+    const statuses = await agent.reloadMcp();
+    sp.stop();
+    const ok = statuses.filter((s) => s.status === "connected").length;
+    setNotice(`${chalk.green("✓")} MCP reload: ${ok}/${statuses.length} terhubung (${agent.mcpToolCount()} tools)`);
+    return;
+  }
+
+  if (picked === "__add__") {
+    const name = await promptModalInput(agent, {
+      title: "◆ Tambah MCP (1/2: Nama)",
+      placeholder: "nama server, mis. context7",
+    });
+    if (!name) return;
+
+    const target = await promptModalInput(agent, {
+      title: `◆ Tambah MCP '${name}' (2/2: URL / Command)`,
+      placeholder: "https://mcp.example.com/sse atau npx -y @org/mcp",
+    });
+    if (!target) return;
+
+    const confirm = await pickStickyOption(agent, {
+      title: "◆ Konfirmasi Tambah MCP",
+      items: [
+        { value: "add", label: "✓ Add", desc: `${name} → ${target}` },
+        { value: "cancel", label: "✗ Batal", desc: "batalkan penambahan MCP" },
+      ],
+      initialIndex: 0,
+      filterable: false,
+      hint: "Enter pada Add untuk simpan & hubungkan · Esc batal",
+    });
+    if (confirm !== "add") return;
+
+    const isUrl = /^https?:\/\//i.test(target);
+    const parts = target.split(/\s+/).filter(Boolean);
+    const entry = isUrl ? { url: target } : { command: parts[0], args: parts.slice(1) };
+    saveGlobalMcpServer(name, entry);
+
+    const sp = ui.spinner(`menghubungkan MCP ${name}…`);
+    const statuses = await agent.reloadMcp();
+    sp.stop();
+    const st = statuses.find((s) => s.name === name);
+    setNotice(
+      st?.status === "connected"
+        ? `${chalk.green("✓")} MCP ${chalk.cyan(name)} ditambahkan (${st.toolCount} tools)`
+        : `${chalk.yellow("⚠")} MCP ${chalk.cyan(name)} tersimpan (${st?.status ?? "pending"})`
+    );
+    return;
+  }
+
+  const targetSrv = servers.find((s) => s.name === picked);
+  if (!targetSrv) return;
+  const disable = targetSrv.status !== "disabled";
+  if (setGlobalMcpServerDisabled(picked, disable)) {
+    const sp = ui.spinner(`${disable ? "menonaktifkan" : "mengaktifkan"} ${picked}…`);
+    await agent.reloadMcp();
+    sp.stop();
+    setNotice(`${chalk.green("✓")} MCP ${chalk.cyan(picked)} ${disable ? "dinonaktifkan" : "diaktifkan"}`);
+  } else {
+    setNotice(chalk.dim(`MCP '${picked}' dari .mcp.json lokal`));
+  }
+}
+
+async function openSkillPicker(agent: Agent): Promise<void> {
+  const found = listSkills(process.cwd());
+  const active = new Set(agent.skillNames());
+  const items: StickyPickerOption<string>[] = [
+    {
+      value: "__install__",
+      label: "+ Pasang Skill Luar",
+      desc: "dari GitHub (mis. remotion-dev/skills), URL, atau folder lokal",
+    },
+    ...found.map((s) => ({
+      value: s.name,
+      label: active.has(s.name) ? `${s.name} ✓` : s.name,
+      desc: s.description,
+    })),
+  ];
+  const picked = await pickStickyOption(agent, {
+    title: "◆ Skills",
+    items,
+    initialIndex: 0,
+    filterable: true,
+    hint: "↑↓ pilih · Enter muat/pasang · Tab lihat isi · Esc tutup",
+    onInspect: async (val) => {
+      if (val === "__install__") return;
+      const skill = readSkill(process.cwd(), val);
+      if (!skill) return;
+      const content = readFileSync(skill.file, "utf8");
+      await showStickyOutput(agent, [
+        `${theme.title(skill.name)} ${theme.muted(`· ${skill.file}`)}`,
+        "",
+        ...content.split(/\r?\n/),
+      ]);
+    },
+  });
+  if (!picked) return;
+  if (picked === "__install__") {
+    const src = await promptModalInput(agent, {
+      title: "◆ Pasang Skill Luar",
+      placeholder: "remotion-dev/skills atau URL / path folder SKILL.md",
+    });
+    if (!src) return;
+    const sp = ui.spinner(`memasang skill dari ${src}…`);
+    try {
+      const installed = await installExternalSkill(process.cwd(), src);
+      sp.stop();
+      for (const s of installed) {
+        agent.addSkill(s.name, readFileSync(s.file, "utf8"));
+      }
+      setNotice(`${chalk.green("✓")} ${installed.length} skill terpasang & dimuat`);
+    } catch (e: any) {
+      sp.stop();
+      setNotice(`${chalk.red("✗")} ${e.message}`);
+    }
+    return;
+  }
+  const skill = readSkill(process.cwd(), picked);
+  if (!skill) {
+    setNotice(chalk.yellow(`skill '${picked}' tidak ditemukan`));
+    return;
+  }
+  const added = agent.addSkill(skill.name, readFileSync(skill.file, "utf8"));
+  setNotice(
+    added
+      ? `${chalk.green("✓")} skill ${chalk.cyan(skill.name)} dimuat`
+      : chalk.dim(`skill ${skill.name} sudah aktif`)
+  );
+}
+
+async function openCommandPalette(
+  agent: Agent,
+  cfg: Config,
+  onFill: (text: string) => void
+): Promise<void> {
+  const picked = await pickStickyOption(agent, {
+    title: "◆ Menu Cepat",
+    items: COMMAND_MENU.map((it) => ({
+      value: it,
+      label: it.label,
+      desc: it.desc,
+    })),
+    initialIndex: 0,
+    filterable: true,
+  });
+  if (!picked) return;
+  if (picked.cmd === "/model") {
+    await openModelPicker(agent, cfg);
+  } else if (picked.cmd === "/level") {
+    await openLevelPicker(agent, cfg);
+  } else if (picked.cmd === "/mcp") {
+    await openMcpPicker(agent);
+  } else if (picked.cmd === "/skills") {
+    await openSkillPicker(agent);
+  } else if (picked.cmd === "/system") {
+    await openSystemPromptEditor(agent, cfg);
+  } else if (picked.needsArg) {
+    onFill(`${picked.cmd} `);
+  } else if (picked.cmd === "/exit" || picked.cmd === "/setup") {
+    onFill(picked.cmd);
+  } else {
+    await runSlashInChat(picked.cmd, agent, cfg);
+  }
+}
+
+async function openLevelPicker(agent: Agent, cfg: Config): Promise<void> {
   const cur = agent.getModelLevel();
   const options: StickyPickerOption<ModelLevel>[] = [
     { value: "high", label: cur === "high" ? "high ✓" : "high", desc: "agent penuh + tool calling (sampai maxIterations)" },
@@ -517,48 +968,63 @@ async function openLevelPicker(agent: Agent): Promise<void> {
   });
   if (picked) {
     agent.setModelLevel(picked);
-    console.log(`${chalk.green("✓")} level → ${theme.accent(picked)}`);
+    cfg.modelLevel = picked;
+    updateConfig({ modelLevel: picked });
+    setNotice(`${chalk.green("✓")} level → ${theme.accent(picked)}`);
   } else {
-    console.log(chalk.dim("pengaturan level dibatalkan"));
+    setNotice(undefined);
   }
 }
 
 async function showStickyOutput(agent: Agent, rawLines: string[]): Promise<void> {
-  const lines = rawLines.flatMap((l) => l.split(/\r?\n/));
-  if (!input.isTTY || !screen.isActive || lines.length === 0) return;
+  if (!input.isTTY || !screen.isActive || rawLines.length === 0) return;
 
   await new Promise<void>((resolve) => {
     let offset = 0;
 
+    const buildWrapped = (innerW: number) =>
+      rawLines.flatMap((l) => {
+        const split = l.split(/\r?\n/);
+        return split.flatMap((line) => (ui.displayWidth(line) > innerW ? ui.wrapAnsiLine(line, innerW) : [line]));
+      });
+
     const paint = () => {
-      const box = inputBox("", 0, "↑↓ scroll · Enter / Esc tutup (hapus dari layar)");
       const rows = process.stdout.rows ?? 24;
-      const maxRows = Math.max(4, rows - box.lines.length - 4);
+      const cols = ui.termWidth();
+      const modalW = Math.min(92, Math.max(40, cols - 4));
+      const lines = buildWrapped(modalW - 4);
+      const maxRows = Math.max(3, rows - 11);
       const maxOffset = Math.max(0, lines.length - maxRows);
       if (offset > maxOffset) offset = maxOffset;
       const slice = lines.slice(offset, offset + maxRows);
       const scrollTag = lines.length > maxRows ? ` (${offset + 1}-${offset + slice.length}/${lines.length})` : "";
-      const footer = chalk.dim(`  ▲▼ scroll${scrollTag} · Enter/Esc tutup`);
-      const panel = lines.length > maxRows ? [...slice, footer] : slice;
-
-      screen.paint(
-        [ui.makeStatusBar(agent), ...panel, ...box.lines],
-        1 + panel.length + box.cursorLine,
-        box.cursorCol
-      );
+      const modal = ui.renderTextModal({
+        title: `◆ Info${scrollTag}`,
+        bodyLines: slice,
+        hint: "↑↓ / PgUp PgDn scroll · Enter / Esc tutup",
+        width: modalW,
+      });
+      const box = inputBox("", 0, ui.inputHint(agent));
+      screen.paint([ui.makeStatusBar(agent), ...box.lines], 1 + box.cursorLine, box.cursorCol);
+      const topRow = Math.max(2, Math.floor((rows - modal.lines.length) / 2) + 1);
+      const leftCol = Math.max(1, Math.floor((cols - modal.width) / 2) + 1);
+      screen.drawOverlay(modal.lines, topRow, leftCol);
     };
 
     const prevOnLayout = screen.onLayout;
     const finish = () => {
       activePickerHandler = undefined;
       screen.onLayout = prevOnLayout;
+      screen.invalidate();
       resolve();
     };
 
     screen.onLayout = paint;
     activePickerHandler = (_s, key) => {
-      const box = inputBox("", 0, "");
-      const maxRows = Math.max(4, (process.stdout.rows ?? 24) - box.lines.length - 4);
+      const rows = process.stdout.rows ?? 24;
+      const modalW = Math.min(92, Math.max(44, ui.termWidth() - 6));
+      const lines = buildWrapped(modalW - 4);
+      const maxRows = Math.max(4, rows - 10);
       const maxOffset = Math.max(0, lines.length - maxRows);
       if (key?.name === "up") {
         if (offset > 0) {
@@ -606,12 +1072,16 @@ const TRANSIENT_SLASH = new Set([
 
 async function runSlashInChat(line: string, agent: Agent, cfg: Config): Promise<SlashResult> {
   const cmd = line.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-  if (!screen.isActive || !TRANSIENT_SLASH.has(cmd)) {
+  if (!screen.isActive) {
     return await handleSlash(line, agent, cfg);
   }
   const captured: string[] = [];
   const origLog = console.log;
+  const origError = console.error;
   console.log = (...args: unknown[]) => {
+    captured.push(args.map((a) => String(a)).join(" "));
+  };
+  console.error = (...args: unknown[]) => {
     captured.push(args.map((a) => String(a)).join(" "));
   };
   let result: SlashResult;
@@ -619,9 +1089,14 @@ async function runSlashInChat(line: string, agent: Agent, cfg: Config): Promise<
     result = await handleSlash(line, agent, cfg);
   } finally {
     console.log = origLog;
+    console.error = origError;
   }
   if (captured.length > 0 && result === "continue") {
-    await showStickyOutput(agent, captured);
+    if (TRANSIENT_SLASH.has(cmd) || captured.length > 1) {
+      await showStickyOutput(agent, captured);
+    } else {
+      setNotice(captured[0]);
+    }
   }
   return result;
 }
@@ -632,7 +1107,7 @@ function drawInput(
   cursor: number,
   popup?: { items: ui.SlashCommandItem[]; index: number }
 ): void {
-  const box = inputBox(text, cursor, ui.inputHint(agent));
+  const box = inputBox(text, cursor, transientNotice ?? ui.inputHint(agent));
   const rows = process.stdout.rows ?? 24;
   const maxPopupRows = Math.max(3, rows - box.lines.length - 5);
   const popupLines =
@@ -696,18 +1171,7 @@ async function chatLoop(agent: Agent, cfg: Config, pendingPrompt?: string | null
   let popupIndex = 0;
   let lastQuery = "";
 
-  const currentPopup = () => {
-    if (popupDismissed) return undefined;
-    const items = getSlashMatches(rl.line);
-    if (items.length === 0) return undefined;
-    if (rl.line !== lastQuery) {
-      lastQuery = rl.line;
-      popupIndex = 0;
-    }
-    if (popupIndex >= items.length) popupIndex = items.length - 1;
-    if (popupIndex < 0) popupIndex = 0;
-    return { items, index: popupIndex };
-  };
+  const currentPopup = (): { items: ui.SlashCommandItem[]; index: number } | undefined => undefined;
 
   const redraw = () => drawInput(agent, rl.line, rl.cursor, currentPopup());
   // resize: gambar ulang kotak dengan lebar/tinggi baru
@@ -725,6 +1189,19 @@ async function chatLoop(agent: Agent, cfg: Config, pendingPrompt?: string | null
     (rl as any)._ttyWrite = (s: any, key: readline.Key) => {
       if (activePickerHandler) {
         activePickerHandler(s, key);
+        return;
+      }
+      if (key?.ctrl && key?.name === "p") {
+        popupDismissed = false;
+        transientNotice = undefined;
+        void openCommandPalette(agent, cfg, (cmdLine) => {
+          replaceLine(cmdLine);
+          if (cmdLine === "/exit" || cmdLine === "/setup") {
+            origTtyWrite(null, { name: "return" });
+          }
+        }).then(() => {
+          redraw();
+        });
         return;
       }
       const popup = currentPopup();
@@ -759,7 +1236,7 @@ async function chatLoop(agent: Agent, cfg: Config, pendingPrompt?: string | null
             replaceLine("");
             popupDismissed = false;
             popupIndex = 0;
-            void (picked.cmd === "/model" ? openModelPicker(agent) : openLevelPicker(agent)).then(() => {
+            void (picked.cmd === "/model" ? openModelPicker(agent, cfg) : openLevelPicker(agent, cfg)).then(() => {
               redraw();
             });
             return;
@@ -776,6 +1253,7 @@ async function chatLoop(agent: Agent, cfg: Config, pendingPrompt?: string | null
 
       if (s || key?.name === "backspace" || key?.name === "delete") {
         popupDismissed = false;
+        transientNotice = undefined;
       }
       origTtyWrite(s, key);
       redraw();
@@ -819,6 +1297,7 @@ async function chatLoop(agent: Agent, cfg: Config, pendingPrompt?: string | null
             return result;
           }
         } else {
+          transientNotice = undefined;
           console.log(userBox(line));
           await runTurn(agent, line);
         }
@@ -943,12 +1422,14 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
     case "/model":
       if (!arg) {
         if (input.isTTY && screen.isActive) {
-          await openModelPicker(agent);
+          await openModelPicker(agent, cfg);
         } else {
           console.log(`model: ${theme.gold(agent.getModel())} · level: ${theme.accent(agent.getModelLevel())}`);
         }
       } else if (isModelLevel(arg)) {
         agent.setModelLevel(arg);
+        cfg.modelLevel = arg;
+        updateConfig({ modelLevel: arg });
         console.log(`level → ${theme.accent(arg)}`);
       } else if (
         arg.startsWith("low ") ||
@@ -956,11 +1437,17 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
         arg.startsWith("high ")
       ) {
         const [lvl, ...rest] = arg.split(/\s+/);
+        const nextModel = rest.join(" ");
         agent.setModelLevel(lvl as ModelLevel);
-        agent.setModel(rest.join(" "));
+        agent.setModel(nextModel);
+        cfg.modelLevel = lvl as ModelLevel;
+        cfg.model = nextModel;
+        updateConfig({ modelLevel: cfg.modelLevel, model: nextModel });
         console.log(`model → ${theme.gold(agent.getModel())} · level ${theme.accent(lvl)}`);
       } else {
         agent.setModel(arg);
+        cfg.model = arg;
+        updateConfig({ model: arg });
         console.log(`model → ${theme.gold(arg)}`);
       }
       return "continue";
@@ -968,12 +1455,14 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
     case "/level":
       if (!arg) {
         if (input.isTTY && screen.isActive) {
-          await openLevelPicker(agent);
+          await openLevelPicker(agent, cfg);
         } else {
           console.log(`level: ${theme.accent(agent.getModelLevel())} ${chalk.dim("(low|medium|high)")}`);
         }
       } else if (isModelLevel(arg)) {
         agent.setModelLevel(arg);
+        cfg.modelLevel = arg;
+        updateConfig({ modelLevel: arg });
         console.log(`${chalk.green("✓")} level → ${theme.accent(arg)}`);
       } else {
         console.log(chalk.yellow("pakai: /level low|medium|high"));
@@ -1080,12 +1569,30 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
         console.log(`${chalk.green("✓")} ${found.length} skill dimuat`);
         return "continue";
       }
-      if (arg.startsWith("add ")) {
-        const name = arg.slice(4).trim();
+      if (arg.startsWith("install ") || arg.startsWith("add ")) {
+        const isInstall = arg.startsWith("install ");
+        const target = (isInstall ? arg.slice(8) : arg.slice(4)).trim();
+        const looksExternal = isInstall || /[\\/:.]/.test(target);
+        if (looksExternal) {
+          const sp = ui.spinner(`memasang skill dari ${target}…`);
+          try {
+            const installed = await installExternalSkill(process.cwd(), target);
+            sp.stop();
+            for (const s of installed) {
+              agent.addSkill(s.name, readFileSync(s.file, "utf8"));
+            }
+            const names = installed.map((s) => chalk.cyan(s.name)).join(", ");
+            console.log(`${chalk.green("✓")} ${installed.length} skill terpasang & dimuat: ${names}`);
+          } catch (e: any) {
+            sp.stop();
+            console.log(`${chalk.red("error:")} ${e.message}`);
+          }
+          return "continue";
+        }
         try {
-          const created = createSkill(process.cwd(), name);
+          const created = createSkill(process.cwd(), target);
           console.log(`${chalk.green("✓")} skill dibuat → ${chalk.cyan(created.file)}`);
-          console.log(chalk.dim("  edit file itu, lalu /skill " + name));
+          console.log(chalk.dim("  edit file itu, lalu /skill " + target));
         } catch (e: any) {
           console.log(`${chalk.red("error:")} ${e.message}`);
         }
@@ -1107,10 +1614,16 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
 
     case "/system":
       if (!arg) {
-        const s = agent.systemPrompt();
-        console.log(s ? `system: ${chalk.dim(s)}` : "(system prompt kosong)");
+        if (input.isTTY && screen.isActive) {
+          await openSystemPromptEditor(agent, cfg);
+        } else {
+          const s = agent.systemPrompt();
+          console.log(s ? `system: ${chalk.dim(s)}` : "(system prompt kosong)");
+        }
       } else {
         agent.setSystemPrompt(arg);
+        cfg.systemPrompt = arg;
+        updateConfig({ systemPrompt: arg });
         console.log(chalk.green("✓") + " system prompt diperbarui");
       }
       return "continue";
@@ -1321,8 +1834,12 @@ async function main(): Promise<void> {
   wireOrchestrator(agent, cfg);
   if (args.system) agent.setSystemPrompt(args.system);
   loadSkills(agent, args.skill ?? []);
-  await agent.initMcp();
-  await agent.loadModelCatalog();
+  if (args.command === "run") {
+    await agent.initMcp();
+  } else {
+    mcpReadyPromise = agent.initMcp();
+  }
+  void agent.loadModelCatalog();
 
   // sesi agent selalu mulai dari layar kosong, termasuk scrollback
   ui.clearScreen();
@@ -1390,8 +1907,8 @@ async function main(): Promise<void> {
     wireOrchestrator(agent, cfg);
     if (args.system) agent.setSystemPrompt(args.system);
     loadSkills(agent, args.skill ?? []);
-    await agent.initMcp();
-    await agent.loadModelCatalog();
+    mcpReadyPromise = agent.initMcp();
+    void agent.loadModelCatalog();
   }
 }
 
