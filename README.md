@@ -40,7 +40,7 @@
 - [Subagent](#subagent)
 - [MCP](#mcp-model-context-protocol)
 - [Slash command](#slash-command)
-- [Slash Command Popup](#slash-command-popup)
+- [Menu Cepat Popup (Ctrl+P)](#menu-cepat-popup-ctrlp)
 - [Tool](#tool)
 - [Pengembangan](#pengembangan)
 - [Lisensi](#lisensi)
@@ -57,22 +57,18 @@ Cocok untuk provider apa pun yang menyediakan endpoint `/chat/completions` yang 
 
 ## Fitur
 
-- **Sticky TUI & Transient Slash Panel:** kotak input dan status bar tetap di bawah, output slash info (`/limits`, `/status`, `/help`, `/agents`, dll.) tampil sebagai panel sementara yang bisa di-scroll dan ditutup bersih tanpa memenuhi terminal.
-- **Streaming SSE:** respons AI mengalir langsung token per token secara real-time (`stream: true`).
+- **Sticky TUI & Modal Popup (`Ctrl+P`):** kotak input dan status bar tetap di bawah; tekan `Ctrl+P` untuk membuka jendela modal terpusat (tanpa perlu `/`) untuk memilih model, level, skill, MCP, edit system prompt, dan melihat info tanpa mengotori riwayat chat.
+- **Streaming SSE & Live Thinking:** respons AI mengalir langsung token per token secara real-time, dengan animasi `thinking…` yang selalu terlihat serta dukungan stream `reasoning_content` / `reasoning` (`💭 thinking…`).
+- **Startup Cepat & Persisten:** koneksi MCP dan katalog `/models` dimuat di background sehingga chat langsung terbuka; perubahan model, level, dan system prompt tersimpan otomatis ke `config.json`.
+- **System Prompt Ringkas (Ponytail Style):** hemat token, disiplin membaca kode sebelum edit, serta dilengkapi **Change Impact Predictor** dan **Time-Travel Debugging**.
 - **Prompt & Response Cache:** cache respons lokal + `cache_control` pada system prompt untuk menghemat token.
-- **Interactive Model & Level Picker:** `/model` mengambil daftar model provider (`GET /models`) dan `/level` menyediakan selector `low` / `medium` / `high` lewat popup sticky tanpa ketik manual.
+- **Interactive Model, Level & System Prompt Editor:** pilih model (`GET /models`), atur level (`low` / `medium` / `high`), dan edit isi system prompt langsung lewat popup modal.
 - **Tool Calling:** `read_file`, `edit_file`, `write_file`, `list_dir`, `find_files`, `grep`, dan `shell` opsional.
-- **MCP Integration:** dukungan Model Context Protocol untuk memperluas kemampuan agent melalui server MCP.
-- **MCP Tools:** menggunakan tools eksternal yang disediakan oleh server MCP yang terhubung.
-- **Slash Command Popup:** popup interaktif untuk membantu menemukan dan memilih slash command.
-- **Command Navigation:** navigasi command melalui antarmuka terminal.
-- **Model Level:** `low`, `medium`, dan `high`; `low` menjawab langsung tanpa tool, `medium` menjalankan iterasi ringkas, `high` menjalankan agent loop penuh.
-- **Skill System:** skill dari `skills/<nama>/SKILL.md` dan `.nusa-forge/skills/<nama>/SKILL.md`.
-- **Subagent:** delegasi tugas ke subagent lewat tool `task`, `send_message`, `list_agents`, dan `cancel_agent`, lengkap dengan agent bawaan `planner` (berpikir & minta persetujuan) dan `reviewer`.
+- **MCP Integration & Popup Manager:** tambah server MCP lewat popup (input nama, URL/command, lalu klik **Add**), toggle aktif/nonaktif, dan reload tanpa restart.
+- **Skill Eksternal & Lokal:** auto-deteksi skill dari `.nusa-forge/skills`, `.agents/skills`, `.claude/skills`, `skills/`, serta folder global (`~/.agents/skills`, dll.), dan pasang skill eksternal dari GitHub/URL/folder lokal.
+- **Subagent:** delegasi tugas ke subagent lewat tool `task`, `send_message`, `list_agents`, dan `cancel_agent`, lengkap dengan agent bawaan `planner` dan `reviewer`.
 - **Context Monitoring:** pemantauan context, token budget, rate limit, dan statistik usage.
-- **Interactive Mode:** mode chat interaktif, sekali jalan, atau binary standalone.
-- **Provider Flexible:** dukungan endpoint LLM yang kompatibel dengan OpenAI.
-- **Indonesian UI:** copy UI berbahasa Indonesia dan palet warna konsisten.
+- **Provider Flexible & Indonesian UI:** mendukung endpoint OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, Groq, Ollama) dengan antarmuka berbahasa Indonesia.
 
 ## Demo
 
@@ -84,9 +80,9 @@ Menampilkan antarmuka utama NusaForge, termasuk terminal UI, percakapan AI, dan 
   <img src="https://raw.githubusercontent.com/lordwanz/nusaforge/main/assets/6098129850200691359.jpg?v=2" alt="Demo NusaForge Terminal Interface" width="900">
 </p>
 
-### 2. Slash Command Popup
+### 2. Menu Cepat Popup (`Ctrl+P`)
 
-Menampilkan popup interaktif untuk mencari dan memilih slash command.
+Menampilkan popup modal interaktif di tengah layar untuk mengakses fitur, model, level, skill, MCP, dan editor system prompt.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/lordwanz/nusaforge/main/assets/6100541259589033571.jpg?v=2" alt="Demo NusaForge Slash Command Popup" width="900">
@@ -287,7 +283,16 @@ Atau saat start:
 nusaforge --skill review
 ```
 
-Folder `.nusa-forge/skills` di workspace juga dibaca dan diprioritaskan untuk skill lokal proyek.
+Folder `.nusa-forge/skills`, `.agents/skills`, `.claude/skills`, `skills/` di workspace serta folder global (`~/.nusa-forge/skills`, `~/.agents/skills`, `~/.claude/skills`) otomatis dibaca sehingga skill eksternal (seperti Remotion) langsung terdeteksi.
+
+Pasang skill dari luar (GitHub repo, URL `SKILL.md`, atau folder lokal):
+
+```text
+/skill install remotion-dev/skills
+/skill install https://raw.githubusercontent.com/.../SKILL.md
+```
+
+Atau lewat `Ctrl+P` → **Skills** → **+ Pasang Skill Luar** (`Tab` untuk melihat isi `SKILL.md` di popup, `Enter` untuk memuat ke sesi).
 
 ## Subagent
 
@@ -389,38 +394,32 @@ Dokumentasi protokol: https://modelcontextprotocol.io/
 | `/update [--check]`      | cek & pasang versi terbaru dari npm              |
 | `/exit`, `/quit`         | keluar                                           |
 
-## Slash Command Popup
+## Menu Cepat Popup (Ctrl+P)
 
-Slash Command Popup mempermudah pengguna menemukan perintah yang tersedia tanpa perlu menghafal semua command.
-
-Dengan antarmuka popup, pengguna dapat melihat daftar command langsung dari terminal ketika mengetik karakter `/`.
-
-### Contoh tampilan
+Tekan `Ctrl+P` kapan saja di mode chat untuk membuka jendela modal terpusat tanpa perlu mengetik `/`:
 
 ```text
-╭────────────────────────────────────────────╮
-│ > /                                        │
-├────────────────────────────────────────────┤
-│  /help       Tampilkan bantuan              │
-│  /status     Status sesi                    │
-│  /model      Lihat atau ganti model         │
-│  /level      Ganti level agent              │
-│  /skill      Muat atau kelola skill         │
-│  /skills     Daftar skill                   │
-│  /tools      Daftar tools                   │
-│  /usage      Statistik penggunaan           │
-│  /compact    Pangkas history                │
-╰────────────────────────────────────────────╯
+╭─ ◆ Menu Cepat (1/21) ────────────────────────────────────────────╮
+│ ⌕ ketik untuk mencari…                                           │
+├──────────────────────────────────────────────────────────────────┤
+│ ▸ Ganti Model              pilih model AI dari provider          │
+│   Level Model              atur level: low, medium, high         │
+│   Status                   info provider, model & session        │
+│   MCP Servers              daftar, tambah (URL) & toggle MCP     │
+│   Skills                   muat, lihat (Tab) & pasang skill luar │
+│   System Prompt            lihat & edit system prompt di popup   │
+├──────────────────────────────────────────────────────────────────┤
+│ ↑↓ pilih · ketik cari · Enter jalan · Esc tutup                  │
+╰──────────────────────────────────────────────────────────────────╯
 ```
 
-### Tujuan fitur
+### Perubahan & Peningkatan Terbaru (v2.2.7)
 
-- Mempermudah penemuan slash command.
-- Mengurangi kebutuhan menghafal perintah.
-- Memberikan pengalaman penggunaan terminal yang lebih intuitif.
-- Mempercepat navigasi fitur NusaForge.
-
-Detail navigasi keyboard: popup menampilkan maksimal 8 perintah sekaligus; gunakan `↑` / `↓` untuk scroll atau ketik huruf untuk memfilter (misal `/ag` untuk `/agents`), `Tab` untuk mengisi, `Enter` untuk menjalankan (atau langsung berpindah ke popup `/model` dan `/level` tanpa mengirim ke chat), dan `Esc` untuk menutup. Output perintah info (`/limits`, `/status`, `/usage`, `/agents`, `/skills`, `/tools`, `/mcp`, `/history`, `/help`) tampil sebagai panel sementara yang dapat di-scroll (`↑`/`↓`) dan ditutup dengan `Enter`/`Esc` agar terminal tetap bersih.
+- **Modal Popup (`Ctrl+P`):** tampilan kotak dialog rapi di tengah layar tanpa menimpa teks chat dan tanpa perlu prefix `/`.
+- **Streaming & Thinking:** respon langsung di-render ke `StickyScreen`, spinner `thinking…` tetap terlihat, dan reasoning token (`reasoning_content`/`reasoning`) ikut ditampilkan live.
+- **Perubahan Persisten:** ganti model, level, dan system prompt otomatis tersimpan ke `config.json` dan tidak mengotori riwayat chat.
+- **Skill Eksternal:** mendukung auto-deteksi `~/.agents/skills` serta instalasi skill dari GitHub/URL/folder lokal lewat popup atau `/skill install`.
+- **Editor System Prompt & MCP Popup:** edit system prompt (`Ctrl+S` simpan, `Ctrl+R` reset default) dan tambah server MCP (input URL/command lalu klik **Add**) langsung di popup.
 
 ## Tool
 
