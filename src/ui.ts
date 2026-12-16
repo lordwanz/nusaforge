@@ -86,7 +86,7 @@ export function displayWidth(s: string): number {
 }
 
 /** Potong string dengan aman tanpa merusak ANSI escape sequence */
-function truncateVisible(s: string, maxCols: number): string {
+export function truncateVisible(s: string, maxCols: number): string {
   if (displayWidth(s) <= maxCols) return s;
   if (maxCols <= 1) return "…";
 
@@ -367,9 +367,11 @@ export function renderPickerPopup(
 
   const counter = `${clamped + 1}/${items.length}`;
   const rawTitle = `${titlePrefix} (${counter}) · ${hintText}`;
-  const titleText = displayWidth(rawTitle) > innerW - 4
-    ? `${titlePrefix} (${counter})`
-    : rawTitle;
+  const fallbackTitle = `${titlePrefix} (${counter})`;
+  const chosenTitle = displayWidth(rawTitle) > innerW - 4 ? fallbackTitle : rawTitle;
+  const titleText = displayWidth(chosenTitle) > innerW - 4
+    ? truncateVisible(chosenTitle, Math.max(6, innerW - 4))
+    : chosenTitle;
   const titleStyled = theme.title(titleText);
   const titleLen = displayWidth(titleStyled);
   const topDashes = Math.max(1, innerW - titleLen - 3);
@@ -678,6 +680,12 @@ export function printHelp(): void {
     ["/shell [on|off]", "cek atau toggle shell tool saat chat"],
     ["/tools", "daftar tool coding aktif beserta deskripsi"],
     ["/agents", "daftar definisi subagent & subagent sesi ini"],
+    ["/multi", "wizard interaktif: pilih model, diskusi, lalu bagi tugas"],
+    ["/discuss [topik]", "diskusi multi-agent (kosong = buka wizard pilih model)"],
+    ["/team [a: t1 | b: t2]", "beri tugas paralel ke beberapa agen/model"],
+    ["/search <query>", "cari informasi di web (DuckDuckGo)"],
+    ["/browse <url>", "baca isi halaman web dari URL"],
+    ["/tls [on|off|ca <path>]", "atur TLS/SSL (atasi error sertifikat)"],
     ["/history", "ringkasan pesan di context saat ini"],
     ["/clear", "bersihkan history percakapan"],
     ["/save [file]", "simpan transcript (.json atau .md)"],

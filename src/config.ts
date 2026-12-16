@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { isModelLevel, type ModelLevel } from "./agent";
 import type { McpServerConfig } from "./mcp";
+import { setTlsRuntime } from "./tls";
 
 export interface Config {
   apiKey: string;
@@ -14,6 +15,8 @@ export interface Config {
   allowShell: boolean;
   contextLimit?: number;
   tokenBudget?: number;
+  tlsInsecure?: boolean;
+  tlsCaFile?: string;
   mcpServers?: Record<string, McpServerConfig>;
 }
 
@@ -80,6 +83,10 @@ export function loadConfig(): Config {
           cfg.tokenBudget = Math.floor(raw.tokenBudget);
         }
         if (typeof raw.allowShell === "boolean") cfg.allowShell = raw.allowShell;
+        if (typeof raw.tlsInsecure === "boolean") cfg.tlsInsecure = raw.tlsInsecure;
+        if (typeof raw.tlsCaFile === "string" && raw.tlsCaFile.trim()) {
+          cfg.tlsCaFile = raw.tlsCaFile.trim();
+        }
         if (raw.mcpServers && typeof raw.mcpServers === "object" && !Array.isArray(raw.mcpServers)) {
           cfg.mcpServers = raw.mcpServers as Record<string, McpServerConfig>;
         }
@@ -102,6 +109,7 @@ export function loadConfig(): Config {
   if (shellEnv === "1" || shellEnv === "true") cfg.allowShell = true;
   else if (shellEnv === "0" || shellEnv === "false") cfg.allowShell = false;
 
+  setTlsRuntime({ insecure: Boolean(cfg.tlsInsecure), caFile: cfg.tlsCaFile });
   return cfg;
 }
 

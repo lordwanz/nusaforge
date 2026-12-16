@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { configPath } from "./config";
 import { VERSION } from "./ui";
+import { tlsFetch } from "./tls";
 
 export interface McpServerConfig {
   /** Stdio transport */
@@ -358,7 +359,7 @@ class HttpMcpClient implements McpTransportClient {
         headers["Mcp-Session-Id"] = this.sessionId;
       }
 
-      const res = await fetch(this.url, {
+      const res = await tlsFetch(this.url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),

@@ -18,8 +18,10 @@ import {
 import { runSetup } from "./setup";
 import { checkForUpdate, installUpdate } from "./update";
 import { listSkills, readSkill, createSkill, installExternalSkill } from "./skills";
-import { listAgents } from "./agents";
+import { listAgents, readAgent } from "./agents";
 import { Orchestrator } from "./orchestrator";
+import { fetchWebPage, formatSearchHits, formatWebPage, searchWeb } from "./browser";
+import { getTlsRuntime, setTlsRuntime } from "./tls";
 import { theme } from "./theme";
 import * as ui from "./ui";
 
@@ -206,6 +208,12 @@ const SLASH_MENU: ui.SlashCommandItem[] = [
   { cmd: "/skills", desc: "daftar skill di skills/<nama>/SKILL.md" },
   { cmd: "/skill", args: "<nama>", desc: "muat atau buat skill baru", hasArgs: true },
   { cmd: "/agents", desc: "daftar definisi subagent & subagent sesi ini" },
+  { cmd: "/multi", desc: "wizard interaktif multi-agent (pilih model, diskusi, bagi tugas)" },
+  { cmd: "/discuss", args: "[topik]", desc: "diskusi multi-agent (kosong = wizard pilih model)", hasArgs: true },
+  { cmd: "/team", args: "[a: t1 | b: t2]", desc: "beri tugas paralel ke beberapa agen/model", hasArgs: true },
+  { cmd: "/search", args: "<query>", desc: "cari informasi di web (DuckDuckGo)", hasArgs: true },
+  { cmd: "/browse", args: "<url>", desc: "baca isi halaman web dari URL", hasArgs: true },
+  { cmd: "/tls", args: "[on|off|ca <path>]", desc: "atur TLS/SSL (atasi error sertifikat)", hasArgs: true },
   { cmd: "/system", args: "[text]", desc: "tampilkan atau ganti system prompt", hasArgs: true },
   { cmd: "/shell", args: "[on|off]", desc: "cek atau toggle shell tool", hasArgs: true },
   { cmd: "/tools", desc: "daftar tool aktif (coding & MCP)" },
@@ -371,9 +379,12 @@ function inputBox(text: string, cursor = text.length, hint?: string): InputBox {
   const lines = [`${chalk.dim("╭")}${chalk.dim("─".repeat(innerW))}${chalk.dim("╮")}`];
   lines.push(...body);
   if (hint) {
-    const h = hint.length > innerW - 2 ? hint.slice(0, innerW - 3) + "…" : hint;
-    const pad = " ".repeat(Math.max(0, innerW - 1 - ui.displayWidth(h)));
-    lines.push(`${chalk.dim("│")} ${chalk.dim(h)}${pad}${chalk.dim("│")}`);
+    const maxHintW = Math.max(4, innerW - 2);
+    const singleLine = hint.replace(/\r?\n/g, " ");
+    const fitted = ui.truncateVisible(singleLine, maxHintW);
+    const styled = /\x1b\[/.test(fitted) ? fitted : chalk.dim(fitted);
+    const pad = " ".repeat(Math.max(0, innerW - 1 - ui.displayWidth(styled)));
+    lines.push(`${chalk.dim("│")} ${styled}${pad}${chalk.dim("│")}`);
   }
   lines.push(`${chalk.dim("╰")}${chalk.dim("─".repeat(innerW))}${chalk.dim("╯")}`);
 
@@ -503,6 +514,266 @@ async function pickStickyOption<T>(
   });
 }
 
+async function pickMultiStickyOptions<T>(
+  agent: Agent,
+  opts: {
+    title: string;
+    items: StickyPickerOption<T>[];
+    initialSelected?: T[];
+    minSelect?: number;
+  }
+): Promise<T[] | undefined> {
+  if (!input.isTTY || !screen.isActive || opts.items.length === 0) return undefined;
+
+  return await new Promise<T[] | undefined>((resolve) => {
+    let query = "";
+    let idx = 0;
+    const selected = new Set<T>(opts.initialSelected ?? []);
+    const minSelect = opts.minSelect ?? 1;
+
+    const filtered = () => {
+      if (!query.trim()) return opts.items;
+      const q = query.trim().toLowerCase();
+      return opts.items.filter(
+        (it) => it.label.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q)
+      );
+    };
+
+    const paint = () => {
+      const list = filtered();
+      if (idx >= list.length) idx = Math.max(0, list.length - 1);
+      const rows = process.stdout.rows ?? 24;
+      const cols = ui.termWidth();
+      const maxVisible = Math.max(3, Math.min(10, rows - 12));
+      const modal = ui.renderModalPopup({
+        title: `${opts.title} [${selected.size} dipilih]`,
+        items: list.map((it) => ({
+          label: `${selected.has(it.value) ? "☑" : "☐"} ${it.label}`,
+          desc: it.desc,
+        })),
+        selectedIdx: idx,
+        maxVisible,
+        query,
+        filterable: true,
+        hint: "↑↓ pilih · Spasi centang · ketik cari · Enter lanjut · Esc batal",
+      });
+      const box = inputBox("", 0, ui.inputHint(agent));
+      screen.paint([ui.makeStatusBar(agent), ...box.lines], 1 + box.cursorLine, box.cursorCol);
+      const topRow = Math.max(2, Math.floor((rows - modal.lines.length) / 2) + 1);
+      const leftCol = Math.max(1, Math.floor((cols - modal.width) / 2) + 1);
+      screen.drawOverlay(modal.lines, topRow, leftCol);
+    };
+
+    const prevOnLayout = screen.onLayout;
+    const finish = (val: T[] | undefined) => {
+      activePickerHandler = undefined;
+      screen.onLayout = prevOnLayout;
+      screen.invalidate();
+      resolve(val);
+    };
+
+    screen.onLayout = paint;
+    activePickerHandler = (s, key) => {
+      const list = filtered();
+      if ((key?.ctrl && key.name === "c") || key?.name === "escape") {
+        finish(undefined);
+        return;
+      }
+      if (key?.name === "space" || s === " ") {
+        const cur = list[idx];
+        if (cur) {
+          if (selected.has(cur.value)) selected.delete(cur.value);
+          else selected.add(cur.value);
+          paint();
+        }
+        return;
+      }
+      if (key?.name === "return" || key?.name === "enter") {
+        if (selected.size < minSelect) {
+          const cur = list[idx];
+          if (cur) selected.add(cur.value);
+        }
+        if (selected.size >= minSelect) {
+          finish([...selected]);
+        } else {
+          paint();
+        }
+        return;
+      }
+      if (key?.name === "up") {
+        if (list.length > 0) idx = (idx - 1 + list.length) % list.length;
+        paint();
+        return;
+      }
+      if (key?.name === "down") {
+        if (list.length > 0) idx = (idx + 1) % list.length;
+        paint();
+        return;
+      }
+      if (key?.name === "backspace") {
+        if (query.length > 0) {
+          query = query.slice(0, -1);
+          idx = 0;
+          paint();
+        }
+        return;
+      }
+      if (typeof s === "string" && s.length > 0 && !key?.ctrl && !key?.meta && !/[\r\n\x00-\x1f\x7f]/.test(s)) {
+        query += s;
+        idx = 0;
+        paint();
+      }
+    };
+
+    paint();
+  });
+}
+
+type MultiAgentMode = "discuss+tasks" | "discuss" | "tasks";
+
+async function openMultiAgentWizard(
+  agent: Agent,
+  cfg: Config,
+  presetMode?: MultiAgentMode
+): Promise<void> {
+  const mode =
+    presetMode ??
+    (await pickStickyOption<MultiAgentMode>(agent, {
+      title: "◆ Multi-Agent Studio",
+      items: [
+        {
+          value: "discuss+tasks",
+          label: "Diskusi + Bagi Tugas",
+          desc: "pilih model, diskusi dulu, lalu kasih tugas masing-masing",
+        },
+        {
+          value: "discuss",
+          label: "Diskusi Saja",
+          desc: "diskusi multi-ronde antar model yang dipilih",
+        },
+        {
+          value: "tugas" as any,
+          label: "Bagi Tugas Paralel",
+          desc: "langsung kasih tugas berbeda ke tiap model",
+        },
+      ].map((x) => ({
+        ...x,
+        value: (x.value === "tugas" ? "tasks" : x.value) as MultiAgentMode,
+      })),
+      initialIndex: 0,
+    }));
+  if (!mode) return;
+
+  const spModels = ui.spinner("mengambil daftar model dari provider…");
+  let modelItems: StickyPickerOption<string>[] = [];
+  try {
+    const fetched = await agent.fetchAvailableModels();
+    spModels.stop();
+    modelItems = fetched.map((m) => ({
+      value: m.id,
+      label: m.id,
+      desc: m.contextWindow ? `ctx ${ui.fmtCompactNum(m.contextWindow)}` : "provider model",
+    }));
+  } catch {
+    spModels.stop();
+  }
+  if (modelItems.length === 0) {
+    const cur = agent.getModel();
+    modelItems = [{ value: cur, label: cur, desc: "model aktif saat ini" }];
+  }
+
+  const minModels = mode === "tasks" ? 1 : 2;
+  const pickedModels = await pickMultiStickyOptions(agent, {
+    title: mode === "tasks" ? "◆ Pilih Model Pelaksana" : "◆ Pilih Model Peserta Diskusi",
+    items: modelItems,
+    initialSelected: modelItems.length > 0 ? [agent.getModel()] : [],
+    minSelect: Math.min(minModels, modelItems.length),
+  });
+  if (!pickedModels || pickedModels.length === 0) return;
+
+  let participants = pickedModels.map((m, i) => ({
+    name: pickedModels.length === 1 ? `Agent-${i + 1}` : m,
+    model: m,
+    role:
+      pickedModels.length === 1
+        ? "Analis"
+        : i === 0
+          ? "Perancang & Solusi"
+          : i === 1
+            ? "Reviewer & Risiko"
+            : `Peserta ${i + 1}`,
+  }));
+  if (mode !== "tasks" && participants.length === 1) {
+    participants = [
+      { name: "Architect", model: pickedModels[0], role: "Perancang arsitektur & solusi" },
+      { name: "Reviewer", model: pickedModels[0], role: "Peninjau risiko & edge case" },
+    ];
+  }
+
+  const orch = activeOrchestrator ?? wireOrchestrator(agent, cfg);
+  let discussionOutput = "";
+
+  if (mode === "discuss" || mode === "discuss+tasks") {
+    const topic = await promptModalInput(agent, {
+      title: "◆ Topik Diskusi Multi-Agent",
+      placeholder: "misal: Rancang arsitektur auth & database yang aman…",
+    });
+    if (!topic) return;
+
+    const sp = ui.spinner(`diskusi (${participants.map((p) => p.name).join(" vs ")})…`);
+    try {
+      discussionOutput = await orch.discuss({ topic, participants, rounds: 2 }, agent, undefined, (ev) =>
+        sp.log(ev.split("\n")[0])
+      );
+      sp.stop();
+    } catch (e: any) {
+      sp.stop();
+      setNotice(`${chalk.red("error:")} ${e.message}`);
+      return;
+    }
+  }
+
+  const outputs: string[] = [];
+  if (discussionOutput) outputs.push(discussionOutput);
+
+  if (mode === "tasks" || mode === "discuss+tasks") {
+    const tasks: Array<{ name: string; model: string; role?: string; task: string }> = [];
+    for (const p of participants) {
+      const taskText = await promptModalInput(agent, {
+        title: `◆ Tugas untuk ${p.name}`,
+        placeholder:
+          mode === "discuss+tasks"
+            ? "ketik tugas spesifik (Enter = lewati / tidak ada tugas)"
+            : `ketik tugas untuk ${p.name}…`,
+      });
+      if (taskText) {
+        const fullTask = discussionOutput
+          ? `Berdasarkan hasil diskusi tim berikut:\n${discussionOutput.slice(0, 2500)}\n\nTugas khusus untukmu (${p.name}):\n${taskText}`
+          : taskText;
+        tasks.push({ name: p.name, model: p.model, role: p.role, task: fullTask });
+      }
+    }
+
+    if (tasks.length > 0) {
+      const sp = ui.spinner(`menjalankan ${tasks.length} tugas paralel…`);
+      try {
+        const taskOut = await orch.teamTasks({ tasks }, agent, undefined, (ev) => sp.log(ev));
+        sp.stop();
+        outputs.push(taskOut);
+      } catch (e: any) {
+        sp.stop();
+        setNotice(`${chalk.red("error:")} ${e.message}`);
+        return;
+      }
+    }
+  }
+
+  if (outputs.length > 0) {
+    const rendered = ui.formatMarkdown(outputs.join("\n\n---\n\n"));
+    await showStickyOutput(agent, rendered.split("\n"));
+  }
+}
+
 /** Notifikasi singkat di area input agar update setting/slash tidak mengotori riwayat chat */
 let transientNotice: string | undefined;
 
@@ -566,6 +837,12 @@ const COMMAND_MENU: PaletteAction[] = [
   { cmd: "/skills", label: "Skills", desc: "daftar skill aktif di workspace" },
   { cmd: "/tools", label: "Tools", desc: "daftar tool coding aktif" },
   { cmd: "/agents", label: "Agents", desc: "daftar subagent & status sesi" },
+  { cmd: "/multi", label: "Multi-Agent Studio", desc: "pilih model, diskusi tim & bagi tugas" },
+  { cmd: "/discuss", label: "Diskusi Multi-Agent", desc: "jalankan diskusi antar model/agen", needsArg: true },
+  { cmd: "/team", label: "Tugas Tim Agen", desc: "bagi tugas paralel ke beberapa model/agen", needsArg: true },
+  { cmd: "/search", label: "Cari di Web", desc: "pencarian web langsung dari terminal", needsArg: true },
+  { cmd: "/browse", label: "Buka URL", desc: "baca konten halaman web (http/https)", needsArg: true },
+  { cmd: "/tls", label: "TLS / SSL", desc: "cek atau toggle bypass TLS (atasi cert error)", needsArg: true },
   { cmd: "/history", label: "Riwayat Context", desc: "ringkasan pesan di context" },
   { cmd: "/compact", label: "Padatkan History", desc: "ringkas history lama (simpan 3 turn)" },
   { cmd: "/clear", label: "Bersihkan History", desc: "hapus semua history percakapan" },
@@ -943,6 +1220,8 @@ async function openCommandPalette(
     await openSkillPicker(agent);
   } else if (picked.cmd === "/system") {
     await openSystemPromptEditor(agent, cfg);
+  } else if (picked.cmd === "/multi") {
+    await openMultiAgentWizard(agent, cfg);
   } else if (picked.needsArg) {
     onFill(`${picked.cmd} `);
   } else if (picked.cmd === "/exit" || picked.cmd === "/setup") {
@@ -976,30 +1255,64 @@ async function openLevelPicker(agent: Agent, cfg: Config): Promise<void> {
   }
 }
 
+function unwrapPanelLines(rawLines: string[]): { title?: string; body: string[] } {
+  const all = rawLines.flatMap((l) => l.split(/\r?\n/));
+  let start = 0;
+  let end = all.length - 1;
+  while (start <= end && all[start].trim() === "") start++;
+  while (end >= start && all[end].trim() === "") end--;
+  const trimmed = all.slice(start, end + 1);
+  if (trimmed.length >= 2) {
+    // eslint-disable-next-line no-control-regex
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const first = strip(trimmed[0]);
+    const last = strip(trimmed[trimmed.length - 1]);
+    if (first.startsWith("╭") && first.endsWith("╮") && last.startsWith("╰") && last.endsWith("╯")) {
+      const m = first.match(/^╭─\s*(.+?)\s*─+╮$/);
+      const title = m ? m[1].trim() : undefined;
+      const body = trimmed.slice(1, -1).map((line) =>
+        line
+          .replace(/^(?:\x1b\[[0-9;]*m)*│(?:\x1b\[[0-9;]*m)*\s?/, "")
+          .replace(/\s?(?:\x1b\[[0-9;]*m)*│(?:\x1b\[[0-9;]*m)*$/, "")
+          .trimEnd()
+      );
+      return { title, body };
+    }
+  }
+  return { body: trimmed };
+}
+
 async function showStickyOutput(agent: Agent, rawLines: string[]): Promise<void> {
   if (!input.isTTY || !screen.isActive || rawLines.length === 0) return;
+
+  const unwrapped = unwrapPanelLines(rawLines);
+  const modalTitle = unwrapped.title ?? "◆ Info";
 
   await new Promise<void>((resolve) => {
     let offset = 0;
 
-    const buildWrapped = (innerW: number) =>
-      rawLines.flatMap((l) => {
-        const split = l.split(/\r?\n/);
-        return split.flatMap((line) => (ui.displayWidth(line) > innerW ? ui.wrapAnsiLine(line, innerW) : [line]));
-      });
-
-    const paint = () => {
+    const getLayout = () => {
       const rows = process.stdout.rows ?? 24;
       const cols = ui.termWidth();
-      const modalW = Math.min(92, Math.max(40, cols - 4));
-      const lines = buildWrapped(modalW - 4);
+      const modalW = Math.min(92, Math.max(36, cols - 4));
       const maxRows = Math.max(3, rows - 11);
+      return { rows, cols, modalW, maxRows };
+    };
+
+    const buildWrapped = (innerW: number) =>
+      unwrapped.body.flatMap((line) =>
+        ui.displayWidth(line) > innerW ? ui.wrapAnsiLine(line, innerW) : [line]
+      );
+
+    const paint = () => {
+      const { rows, cols, modalW, maxRows } = getLayout();
+      const lines = buildWrapped(modalW - 4);
       const maxOffset = Math.max(0, lines.length - maxRows);
       if (offset > maxOffset) offset = maxOffset;
       const slice = lines.slice(offset, offset + maxRows);
       const scrollTag = lines.length > maxRows ? ` (${offset + 1}-${offset + slice.length}/${lines.length})` : "";
       const modal = ui.renderTextModal({
-        title: `◆ Info${scrollTag}`,
+        title: `${modalTitle}${scrollTag}`,
         bodyLines: slice,
         hint: "↑↓ / PgUp PgDn scroll · Enter / Esc tutup",
         width: modalW,
@@ -1021,10 +1334,8 @@ async function showStickyOutput(agent: Agent, rawLines: string[]): Promise<void>
 
     screen.onLayout = paint;
     activePickerHandler = (_s, key) => {
-      const rows = process.stdout.rows ?? 24;
-      const modalW = Math.min(92, Math.max(44, ui.termWidth() - 6));
+      const { modalW, maxRows } = getLayout();
       const lines = buildWrapped(modalW - 4);
-      const maxRows = Math.max(4, rows - 10);
       const maxOffset = Math.max(0, lines.length - maxRows);
       if (key?.name === "up") {
         if (offset > 0) {
@@ -1070,9 +1381,16 @@ const TRANSIENT_SLASH = new Set([
   "/history",
 ]);
 
+const CHAT_OUTPUT_SLASH = new Set(["/search", "/browse"]);
+
 async function runSlashInChat(line: string, agent: Agent, cfg: Config): Promise<SlashResult> {
   const cmd = line.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
   if (!screen.isActive) {
+    return await handleSlash(line, agent, cfg);
+  }
+  if (CHAT_OUTPUT_SLASH.has(cmd)) {
+    transientNotice = undefined;
+    console.log(userBox(line));
     return await handleSlash(line, agent, cfg);
   }
   const captured: string[] = [];
@@ -1699,6 +2017,192 @@ async function handleSlash(line: string, agent: Agent, cfg: Config): Promise<Sla
 
     case "/setup":
       return "restart";
+
+    case "/tls": {
+      const sub = arg.trim().toLowerCase();
+      if (!sub) {
+        const st = getTlsRuntime();
+        console.log(
+          `tls: ${st.insecure ? chalk.yellow("insecure (skip verify)") : chalk.green("strict")}` +
+            (st.caFile ? chalk.dim(` · ca: ${st.caFile}`) : "")
+        );
+        return "continue";
+      }
+      if (sub === "on" || sub === "insecure") {
+        cfg.tlsInsecure = true;
+        updateConfig({ tlsInsecure: true });
+        setTlsRuntime({ insecure: true });
+        console.log(`${chalk.yellow("⚠")} tls verification → ${chalk.yellow("off (insecure)")}`);
+        return "continue";
+      }
+      if (sub === "off" || sub === "strict") {
+        cfg.tlsInsecure = false;
+        updateConfig({ tlsInsecure: false });
+        setTlsRuntime({ insecure: false });
+        console.log(`${chalk.green("✓")} tls verification → ${chalk.green("strict")}`);
+        return "continue";
+      }
+      if (sub.startsWith("ca ")) {
+        const caPath = arg.slice(3).trim();
+        if (!caPath || caPath === "clear" || caPath === "off") {
+          cfg.tlsCaFile = undefined;
+          updateConfig({ tlsCaFile: undefined });
+          setTlsRuntime({ caFile: undefined });
+          console.log(chalk.dim("✓ custom CA cert dihapus"));
+        } else {
+          cfg.tlsCaFile = caPath;
+          updateConfig({ tlsCaFile: caPath });
+          setTlsRuntime({ caFile: caPath });
+          console.log(`${chalk.green("✓")} custom CA cert → ${chalk.cyan(caPath)}`);
+        }
+        return "continue";
+      }
+      console.log(`gunakan: ${chalk.cyan("/tls [on|off|ca <path-pem>|ca clear]")}`);
+      return "continue";
+    }
+
+    case "/search": {
+      if (!arg) {
+        console.log(`${chalk.dim("contoh:")} ${chalk.cyan("/search bun typescript tutorial")}`);
+        return "continue";
+      }
+      const sp = ui.spinner(`mencari "${arg}"…`);
+      try {
+        const hits = await searchWeb(arg, { limit: 8 });
+        sp.stop();
+        console.log(ui.hr(`${theme.diamondEmber} ${theme.title("Web Search")}`));
+        console.log(ui.formatMarkdown(formatSearchHits(arg, hits)));
+        console.log();
+      } catch (e: any) {
+        sp.stop();
+        console.log(`${chalk.red("error:")} ${e.message}`);
+      }
+      return "continue";
+    }
+
+    case "/browse": {
+      if (!arg) {
+        console.log(`${chalk.dim("contoh:")} ${chalk.cyan("/browse https://bun.sh/docs")}`);
+        return "continue";
+      }
+      const target = /^https?:\/\//i.test(arg) ? arg : `https://${arg}`;
+      const sp = ui.spinner(`membuka ${target}…`);
+      try {
+        const page = await fetchWebPage(target, { includeLinks: true });
+        sp.stop();
+        console.log(ui.hr(`${theme.diamondEmber} ${theme.title("Web Browse")}`));
+        console.log(ui.formatMarkdown(formatWebPage(page)));
+        console.log();
+      } catch (e: any) {
+        sp.stop();
+        console.log(`${chalk.red("error:")} ${e.message}`);
+      }
+      return "continue";
+    }
+
+    case "/multi":
+      if (input.isTTY && screen.isActive) {
+        await openMultiAgentWizard(agent, cfg);
+      } else {
+        console.log(chalk.dim("gunakan: /discuss <topik> atau /team <model1: tugas1 | model2: tugas2>"));
+      }
+      return "continue";
+
+    case "/discuss": {
+      if (!arg) {
+        if (input.isTTY && screen.isActive) {
+          await openMultiAgentWizard(agent, cfg, "discuss");
+          return "continue";
+        }
+        console.log(
+          `${chalk.dim("contoh:")} ${chalk.cyan("/discuss arsitektur auth JWT vs session")}`
+        );
+        console.log(
+          `${chalk.dim("atau:")}   ${chalk.cyan("/discuss planner,reviewer | review keamanan API")}`
+        );
+        return "continue";
+      }
+      const orch = activeOrchestrator ?? wireOrchestrator(agent, cfg);
+      let participants: Array<{ name: string; role?: string; model?: string }> = [
+        { name: "planner", role: "Perancang arsitektur & solusi" },
+        { name: "reviewer", role: "Peninjau risiko, edge case & kualitas" },
+      ];
+      let topic = arg;
+      if (arg.includes("|")) {
+        const [left, ...rest] = arg.split("|");
+        const names = left
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const right = rest.join("|").trim();
+        if (names.length >= 2 && right) {
+          participants = names.map((name) => ({
+            name,
+            model: readAgent(process.cwd(), name) ? undefined : name,
+          }));
+          topic = right;
+        }
+      }
+      const sp = ui.spinner(`diskusi multi-agent (${participants.map((p) => p.name).join(", ")})…`);
+      try {
+        const out = await orch.discuss({ topic, participants, rounds: 2 }, agent, undefined, (ev) =>
+          sp.log(ev.split("\n")[0])
+        );
+        sp.stop();
+        console.log(ui.formatMarkdown(out));
+      } catch (e: any) {
+        sp.stop();
+        console.log(`${chalk.red("error:")} ${e.message}`);
+      }
+      return "continue";
+    }
+
+    case "/team": {
+      if (!arg) {
+        if (input.isTTY && screen.isActive) {
+          await openMultiAgentWizard(agent, cfg, "tasks");
+          return "continue";
+        }
+        console.log(
+          `${chalk.dim("contoh:")} ${chalk.cyan("/team planner: rancang skema DB | reviewer: audit keamanan endpoint")}`
+        );
+        return "continue";
+      }
+      const segments = arg
+        .split("|")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const tasks = segments
+        .map((seg) => {
+          const idx = seg.indexOf(":");
+          if (idx <= 0) return undefined;
+          const name = seg.slice(0, idx).trim();
+          const task = seg.slice(idx + 1).trim();
+          return name && task
+            ? { name, task, model: readAgent(process.cwd(), name) ? undefined : name }
+            : undefined;
+        })
+        .filter((t): t is { name: string; task: string; model: string | undefined } => Boolean(t));
+
+      if (tasks.length === 0) {
+        console.log(
+          `${chalk.yellow("⚠")} format salah. Gunakan: ${chalk.cyan("/team nama1: tugas1 | nama2: tugas2")}`
+        );
+        return "continue";
+      }
+
+      const orch = activeOrchestrator ?? wireOrchestrator(agent, cfg);
+      const sp = ui.spinner(`menjalankan ${tasks.length} agen paralel…`);
+      try {
+        const out = await orch.teamTasks({ tasks }, agent, undefined, (ev) => sp.log(ev));
+        sp.stop();
+        console.log(ui.formatMarkdown(out));
+      } catch (e: any) {
+        sp.stop();
+        console.log(`${chalk.red("error:")} ${e.message}`);
+      }
+      return "continue";
+    }
 
     case "/update": {
       const checkOnly = arg === "--check" || arg === "check";

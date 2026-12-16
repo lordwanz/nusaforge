@@ -63,7 +63,10 @@ Cocok untuk provider apa pun yang menyediakan endpoint `/chat/completions` yang 
 - **System Prompt Ringkas (Ponytail Style):** hemat token, disiplin membaca kode sebelum edit, serta dilengkapi **Change Impact Predictor** dan **Time-Travel Debugging**.
 - **Prompt & Response Cache:** cache respons lokal + `cache_control` pada system prompt untuk menghemat token.
 - **Interactive Model, Level & System Prompt Editor:** pilih model (`GET /models`), atur level (`low` / `medium` / `high`), dan edit isi system prompt langsung lewat popup modal.
-- **Tool Calling:** `read_file`, `edit_file`, `write_file`, `list_dir`, `find_files`, `grep`, dan `shell` opsional.
+- **Tool Calling:** `read_file`, `edit_file`, `write_file`, `list_dir`, `find_files`, `grep`, `web_search`, `web_fetch`, dan `shell` opsional.
+- **Web Browsing & Search (`/search`, `/browse`):** cari informasi di web (DuckDuckGo dengan fallback otomatis ke Bing) dan baca isi halaman URL langsung di area chat.
+- **Multi-Agent Studio (`/multi`, `/discuss`, `/team`):** pilih beberapa model/agen peserta, jalankan diskusi multi-ronde, lalu bagi tugas paralel ke masing-masing model (`discuss_agents` & `team_tasks`).
+- **Penanganan TLS/SSL (`/tls`):** atasi error sertifikat/proxy (`SELF_SIGNED_CERT_IN_CHAIN`, `EPROTO`, dll.) via `/tls on`, custom CA `.pem` (`/tls ca`), atau env `NUSA_TLS_INSECURE=1`.
 - **MCP Integration & Popup Manager:** tambah server MCP lewat popup (input nama, URL/command, lalu klik **Add**), toggle aktif/nonaktif, dan reload tanpa restart.
 - **Skill Eksternal & Lokal:** auto-deteksi skill dari `.nusa-forge/skills`, `.agents/skills`, `.claude/skills`, `skills/`, serta folder global (`~/.agents/skills`, dll.), dan pasang skill eksternal dari GitHub/URL/folder lokal.
 - **Subagent:** delegasi tugas ke subagent lewat tool `task`, `send_message`, `list_agents`, dan `cancel_agent`, lengkap dengan agent bawaan `planner` dan `reviewer`.
@@ -384,6 +387,12 @@ Dokumentasi protokol: https://modelcontextprotocol.io/
 | `/skill <nama>`          | muat skill                                       |
 | `/skills`                | daftar skill                                     |
 | `/agents`                | daftar definisi subagent & subagent sesi ini     |
+| `/multi`                 | wizard interaktif: pilih model, diskusi & bagi tugas |
+| `/discuss [topik]`       | diskusi multi-agent (kosong = buka wizard pilih model) |
+| `/team [a: t1 \| b: t2]` | bagi tugas paralel ke beberapa agen/model        |
+| `/search <query>`        | cari informasi di web (DuckDuckGo / Bing)        |
+| `/browse <url>`          | baca isi halaman web dari URL di area chat       |
+| `/tls [on\|off\|ca]`     | atur verifikasi TLS/SSL atau custom CA `.pem`    |
 | `/system [teks]`         | lihat atau set system prompt                     |
 | `/shell [on\|off]`       | lihat atau ubah izin shell                       |
 | `/tools`                 | daftar tool aktif                                |
@@ -413,13 +422,12 @@ Tekan `Ctrl+P` kapan saja di mode chat untuk membuka jendela modal terpusat tanp
 ╰──────────────────────────────────────────────────────────────────╯
 ```
 
-### Perubahan & Peningkatan Terbaru (v2.2.7)
+### Perubahan & Peningkatan Terbaru (v2.3.0)
 
-- **Modal Popup (`Ctrl+P`):** tampilan kotak dialog rapi di tengah layar tanpa menimpa teks chat dan tanpa perlu prefix `/`.
-- **Streaming & Thinking:** respon langsung di-render ke `StickyScreen`, spinner `thinking…` tetap terlihat, dan reasoning token (`reasoning_content`/`reasoning`) ikut ditampilkan live.
-- **Perubahan Persisten:** ganti model, level, dan system prompt otomatis tersimpan ke `config.json` dan tidak mengotori riwayat chat.
-- **Skill Eksternal:** mendukung auto-deteksi `~/.agents/skills` serta instalasi skill dari GitHub/URL/folder lokal lewat popup atau `/skill install`.
-- **Editor System Prompt & MCP Popup:** edit system prompt (`Ctrl+S` simpan, `Ctrl+R` reset default) dan tambah server MCP (input URL/command lalu klik **Add**) langsung di popup.
+- **Multi-Agent Studio (`/multi`, `/discuss`, `/team`):** pilih beberapa model/agen sekaligus lewat modal centang, diskusikan topik multi-ronde, lalu bagikan tugas paralel per model dengan konteks hasil diskusi.
+- **Web Browsing & Search (`/search`, `/browse`):** tool `web_search` & `web_fetch` untuk AI agent serta slash command yang hasilnya langsung tampil di area chat (dengan fallback otomatis DuckDuckGo → Bing).
+- **TLS/SSL Error Handling (`/tls`):** deteksi error sertifikat & `EPROTO`, toggle `/tls on|off`, dan dukungan custom CA `.pem` (`/tls ca <path>`).
+- **Perbaikan TUI & Box Chat:** pemotongan notice di kotak input menggunakan lebar visual ANSI (`truncateVisible`) dan modal info tanpa double-border.
 
 ## Tool
 
@@ -431,7 +439,11 @@ Tekan `Ctrl+P` kapan saja di mode chat untuk membuka jendela modal terpusat tanp
 | `list_dir`   | lihat isi folder                              |
 | `find_files` | cari file berdasarkan pola                    |
 | `grep`       | cari teks di dalam file                       |
-| `shell`      | jalankan perintah shell, hanya jika diizinkan |
+| `shell`          | jalankan perintah shell, hanya jika diizinkan |
+| `web_search`     | cari informasi di web (DuckDuckGo / Bing)     |
+| `web_fetch`      | ambil dan baca konten halaman web (http/https)|
+| `discuss_agents` | jalankan diskusi multi-ronde antar agen/model |
+| `team_tasks`     | bagi tugas paralel ke beberapa agen/model     |
 
 ## Pengembangan
 
@@ -450,8 +462,10 @@ src/
   index.ts         entry point, CLI, REPL, slash command
   agent.ts         agent loop, level, skill, usage
   agents.ts        discovery & parser definisi subagent (.md)
-  orchestrator.ts  orkestrasi subagent (task, send, cancel, list)
+  orchestrator.ts  orkestrasi subagent & multi-agent (task, discuss, teamTasks)
   client.ts        HTTP client provider OpenAI-compatible
+  browser.ts       web search & fetch halaman HTML/JSON/teks
+  tls.ts           helper TLS/SSL, custom CA, dan penanganan EPROTO
   tools.ts         implementasi tool & bridge subagent
   mcp.ts           koneksi dan integrasi MCP
   context.ts       discovery AGENTS.md/CLAUDE.md & estimasi context

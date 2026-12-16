@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync, statSync, cpSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { tlsFetch } from "./tls";
 import { spawnSync } from "node:child_process";
 
 export interface SkillInfo {
@@ -193,7 +194,7 @@ export async function installExternalSkill(
 
   // 3. URL langsung ke SKILL.md
   if (/^https?:\/\//i.test(src)) {
-    const res = await fetch(src, { signal: AbortSignal.timeout(15_000) });
+    const res = await tlsFetch(src, { signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`gagal unduh skill (${res.status}): ${src}`);
     const content = await res.text();
     const fm = frontmatter(content);

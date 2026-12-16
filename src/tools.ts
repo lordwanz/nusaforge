@@ -2,6 +2,12 @@ import { readFile, writeFile, readdir, mkdir, stat } from "node:fs/promises";
 import { resolve, dirname, relative } from "node:path";
 import { spawn } from "node:child_process";
 import type { McpManager } from "./mcp";
+import {
+  fetchWebPage,
+  formatSearchHits,
+  formatWebPage,
+  searchWeb,
+} from "./browser";
 
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_READ_LINES = 350;
@@ -34,15 +40,50 @@ export interface SpawnRequest {
   fork?: boolean;
 }
 
+export interface DiscussParticipant {
+  name: string;
+  role?: string;
+  agent?: string;
+  model?: string;
+}
+
+export interface DiscussRequest {
+  topic: string;
+  participants: DiscussParticipant[];
+  rounds?: number;
+}
+
+export interface TeamTaskItem {
+  name: string;
+  task: string;
+  agent?: string;
+  role?: string;
+  model?: string;
+}
+
+export interface TeamTasksRequest {
+  tasks: TeamTaskItem[];
+  discussSummary?: boolean;
+}
+
 /** Jembatan ke orchestrator, disuntik supaya tools tidak mengimpor Agent (hindari siklus) */
 export interface AgentBridge {
   task(req: SpawnRequest): Promise<string>;
   send(to: string, message: string): string;
   cancel(to: string): string;
   list(): Array<{ name: string; description: string; status: string; report?: string }>;
+  discuss?(req: DiscussRequest, signal?: AbortSignal): Promise<string>;
+  teamTasks?(req: TeamTasksRequest, signal?: AbortSignal): Promise<string>;
 }
 
-const BRIDGE_TOOLS = ["task", "send_message", "cancel_agent", "list_agents"] as const;
+const BRIDGE_TOOLS = [
+  "task",
+  "send_message",
+  "cancel_agent",
+  "list_agents",
+  "discuss_agents",
+  "team_tasks",
+] as const;
 
 export class ToolRegistry {
   private opts: ToolRegistryOptions;
@@ -207,6 +248,39 @@ export class ToolRegistry {
         },
       });
     }
+    tools.push(
+      {
+        type: "function",
+        function: {
+          name: "web_search",
+          description: "Search the web (DuckDuckGo) and return top result titles, URLs, and snippets.",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "Search query" },
+              limit: { type: "number", description: "Maximum results to return (1-20, default 8)" },
+            },
+            required: ["query"],
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "web_fetch",
+          description: "Fetch and read a web page (HTML, JSON, or text) from an http/https URL.",
+          parameters: {
+            type: "object",
+            properties: {
+              url: { type: "string", description: "Target http/https URL" },
+              maxChars: { type: "number", description: "Max characters to return (default 12000)" },
+              includeLinks: { type: "boolean", description: "Include extracted links from the page" },
+            },
+            required: ["url"],
+          },
+        },
+      }
+    );
     if (this.mcp) {
       for (const t of this.mcp.getTools()) {
         tools.push({
@@ -277,6 +351,69 @@ export class ToolRegistry {
           parameters: { type: "object", properties: {} },
         },
       });
+      tools.push({
+        type: "function",
+        function: {
+          name: "discuss_agents",
+          description:
+            "Run a multi-round discussion among multiple agents with different roles/perspectives on a topic, returning the shared discussion transcript.",
+          parameters: {
+            type: "object",
+            properties: {
+              topic: { type: "string", description: "Topic, question, or problem for the agents to discuss" },
+              rounds: { type: "number", description: "Number of discussion rounds (1-4, default 2)" },
+              participants: {
+                type: "array",
+                description: "List of participating agents (at least 2)",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string", description: "Display name for this participant" },
+                    role: { type: "string", description: "Perspective or responsibility of this participant" },
+                    agent: { type: "string", description: "Optional agent definition name (.nusa-forge/agents/<name>.md)" },
+                    model: { type: "string", description: "Optional model ID for this participant" },
+                  },
+                  required: ["name"],
+                },
+              },
+            },
+            required: ["topic", "participants"],
+          },
+        },
+      });
+      tools.push({
+        type: "function",
+        function: {
+          name: "team_tasks",
+          description:
+            "Assign distinct tasks to multiple agents and execute them in parallel, returning each agent's result.",
+          parameters: {
+            type: "object",
+            properties: {
+              tasks: {
+                type: "array",
+                description: "List of agent task assignments to run in parallel",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string", description: "Agent label for this assignment" },
+                    task: { type: "string", description: "Specific task instructions for this agent" },
+                    agent: { type: "string", description: "Optional agent definition name" },
+                    role: { type: "string", description: "Optional role instruction" },
+                    model: { type: "string", description: "Optional model ID for this agent" },
+                  },
+                  required: ["name", "task"],
+                },
+              },
+              discussSummary: {
+                type: "boolean",
+                description: "If true, follow up with a brief cross-review discussion of the results",
+              },
+            },
+            required: ["tasks"],
+          },
+        },
+      });
     }
     return tools.filter((t) => this.permits((t as { function: { name: string } }).function.name));
   }
@@ -317,6 +454,23 @@ export class ToolRegistry {
           }
           return await runShell(args.cmd, this.opts.cwd, signal);
         }
+        case "web_search": {
+          if (typeof args.query !== "string" || !args.query.trim()) {
+            return "error: 'query' must be a non-empty string";
+          }
+          const limit = typeof args.limit === "number" ? args.limit : undefined;
+          const hits = await searchWeb(args.query, { limit, signal });
+          return formatSearchHits(args.query, hits);
+        }
+        case "web_fetch": {
+          if (typeof args.url !== "string" || !args.url.trim()) {
+            return "error: 'url' must be a non-empty string";
+          }
+          const maxChars = typeof args.maxChars === "number" ? args.maxChars : undefined;
+          const includeLinks = args.includeLinks === true;
+          const page = await fetchWebPage(args.url, { maxChars, includeLinks, signal });
+          return formatWebPage(page);
+        }
         case "task": {
           if (!this.bridge) return "task tool unavailable";
           if (typeof args.description !== "string" || !args.description.trim()) {
@@ -351,6 +505,48 @@ export class ToolRegistry {
           return items.length > 0
             ? items.map((i) => `- ${i.name} [${i.status}] ${i.description}`).join("\n")
             : "(no subagents yet)";
+        }
+        case "discuss_agents": {
+          if (!this.bridge?.discuss) return "discuss_agents tool unavailable";
+          if (typeof args.topic !== "string" || !args.topic.trim()) {
+            return "error: 'topic' must be a non-empty string";
+          }
+          const rawParts = Array.isArray(args.participants) ? args.participants : [];
+          const participants: DiscussParticipant[] = rawParts
+            .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+            .map((p) => ({
+              name: typeof p.name === "string" ? p.name.trim() : "",
+              role: typeof p.role === "string" ? p.role.trim() : undefined,
+              agent: typeof p.agent === "string" ? p.agent.trim() : undefined,
+              model: typeof p.model === "string" ? p.model.trim() : undefined,
+            }))
+            .filter((p) => p.name.length > 0);
+          if (participants.length < 2) {
+            return "error: 'participants' must have at least 2 agents";
+          }
+          const rounds = typeof args.rounds === "number" ? args.rounds : undefined;
+          return await this.bridge.discuss({ topic: args.topic, participants, rounds }, signal);
+        }
+        case "team_tasks": {
+          if (!this.bridge?.teamTasks) return "team_tasks tool unavailable";
+          const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+          const tasks: TeamTaskItem[] = rawTasks
+            .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+            .map((t) => ({
+              name: typeof t.name === "string" ? t.name.trim() : "",
+              task: typeof t.task === "string" ? t.task.trim() : "",
+              agent: typeof t.agent === "string" ? t.agent.trim() : undefined,
+              role: typeof t.role === "string" ? t.role.trim() : undefined,
+              model: typeof t.model === "string" ? t.model.trim() : undefined,
+            }))
+            .filter((t) => t.name.length > 0 && t.task.length > 0);
+          if (tasks.length === 0) {
+            return "error: 'tasks' must contain at least 1 valid assignment";
+          }
+          return await this.bridge.teamTasks(
+            { tasks, discussSummary: args.discussSummary === true },
+            signal
+          );
         }
         default:
           if (this.mcp?.hasTool(name)) {

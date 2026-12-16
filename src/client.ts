@@ -1,3 +1,5 @@
+import { tlsFetch } from "./tls";
+
 export interface ToolCall {
   id: string;
   type: "function";
@@ -146,7 +148,7 @@ export class LLMClient {
         body.stream = true;
         body.stream_options = { include_usage: true };
       }
-      return await fetch(`${this.baseUrl}/chat/completions`, {
+      return await tlsFetch(`${this.baseUrl}/chat/completions`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -234,7 +236,7 @@ export class LLMClient {
       if (this.apiKey && this.apiKey !== "local") {
         headers.Authorization = `Bearer ${this.apiKey}`;
       }
-      const res = await fetch(`${this.baseUrl}/models`, {
+      const res = await tlsFetch(`${this.baseUrl}/models`, {
         headers,
         signal: AbortSignal.timeout(10_000),
       });
